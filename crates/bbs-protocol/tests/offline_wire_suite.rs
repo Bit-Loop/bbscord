@@ -2376,3 +2376,130 @@ fn call_connect_op13_and_active_other_device_dm_call_lifecycle() {
         .iter()
         .any(|e| matches!(e, BackendEvent::CallRingUpdated(CallRingState::Idle))));
 }
+
+#[tokio::test]
+async fn gateway_recovers_from_dead_resume_url_by_falling_back_to_primary() {
+    // Allocate a guaranteed-closed local port to simulate an unreachable shard resume_gateway_url.
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind dead port");
+    let dead_addr = dead_listener.local_addr().expect("dead addr");
+    drop(dead_listener);
+
+    // Primary mock Gateway server that accepts connection 1 (IDENTIFY -> READY pointing at
+    // dead_addr, then drops) and connection 2 (fallback RESUME -> RESUMED).
+    let primary_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind primary");
+    let primary_addr = primary_listener.local_addr().expect("primary addr");
+    let saw_fallback_resume = Arc::new(AtomicUsize::new(0));
+    let saw_clone = Arc::clone(&saw_fallback_resume);
+
+    let server = tokio::spawn(async move {
+        // Session 1: IDENTIFY -> READY with unreachable resume_gateway_url -> abrupt drop.
+        let (stream1, _) = primary_listener.accept().await.expect("accept 1");
+        let mut ws1 = tokio_tungstenite::accept_async(stream1)
+            .await
+            .expect("ws accept 1");
+        ws1.send(WsMessage::Text(
+            serde_json::json!({"op": 10, "d": {"heartbeat_interval": 30_000}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("hello 1");
+        let id_frame = ws1.next().await.expect("identify frame").expect("ok");
+        let id_val: serde_json::Value =
+            serde_json::from_str(id_frame.to_text().expect("text")).expect("json");
+        assert_eq!(id_val["op"], opcodes::IDENTIFY);
+
+        let ready = serde_json::json!({
+            "op": 0, "s": 1, "t": "READY",
+            "d": {
+                "session_id": "sess-fallback-1",
+                "resume_gateway_url": format!("ws://{dead_addr}"),
+                "user": {"id": "1001", "username": "sysop", "global_name": "SysOp"},
+                "users": [],
+                "guilds": [],
+                "private_channels": []
+            }
+        });
+        ws1.send(WsMessage::Text(ready.to_string().into()))
+            .await
+            .expect("ready 1");
+        drop(ws1);
+
+        // Session 2: After dead_addr fails, client MUST fall back to primary_addr and RESUME!
+        let (stream2, _) = primary_listener.accept().await.expect("accept 2");
+        let mut ws2 = tokio_tungstenite::accept_async(stream2)
+            .await
+            .expect("ws accept 2");
+        ws2.send(WsMessage::Text(
+            serde_json::json!({"op": 10, "d": {"heartbeat_interval": 30_000}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("hello 2");
+        let resume_frame = ws2.next().await.expect("resume frame").expect("ok");
+        let resume_val: serde_json::Value =
+            serde_json::from_str(resume_frame.to_text().expect("text")).expect("json");
+        assert_eq!(resume_val["op"], opcodes::RESUME);
+        assert_eq!(resume_val["d"]["session_id"], "sess-fallback-1");
+        saw_clone.fetch_add(1, Ordering::SeqCst);
+
+        ws2.send(WsMessage::Text(
+            serde_json::json!({"op": 0, "s": 2, "t": "RESUMED", "d": {}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("resumed");
+
+        // Hold open until client shuts down.
+        while ws2.next().await.is_some() {}
+    });
+
+    let fp = DiscordFingerprint::new(FingerprintConfig::default()).expect("fp");
+    let token = SecretToken::new("fake.token.value").expect("token");
+    let (events_tx, _) = broadcast::channel(64);
+    let cfg = GatewayConfig {
+        gateway_url: format!("ws://{primary_addr}/?v=10&encoding=json"),
+        initial_reconnect_backoff: Duration::from_millis(50),
+        max_reconnect_backoff: Duration::from_millis(200),
+        heartbeat_jitter_override: Some(0.9),
+        ..GatewayConfig::default()
+    };
+    let (gw, handle) = DiscordGateway::new(token, fp, cfg, events_tx);
+    let mut rx = handle.subscribe_events();
+    let gw_task = tokio::spawn(gw.run());
+
+    let mut saw_connect_err = false;
+    let mut saw_resumed_ready = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
+            Ok(Ok(BackendEvent::ErrorBanner { scope, message, .. }))
+                if scope == "gateway" && message.contains("gateway connect error") =>
+            {
+                saw_connect_err = true;
+            }
+            Ok(Ok(BackendEvent::ConnectionChanged {
+                state: ConnectionState::Ready,
+                detail: Some(d),
+                ..
+            })) if d == "session resumed" => {
+                saw_resumed_ready = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let _ = handle.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(3), gw_task).await;
+    server.abort();
+
+    assert!(saw_connect_err, "expected connect error against dead resume_gateway_url");
+    assert!(
+        saw_resumed_ready,
+        "gateway must fall back from dead resume_gateway_url to primary URL and resume"
+    );
+    assert_eq!(saw_fallback_resume.load(Ordering::SeqCst), 1);
+}

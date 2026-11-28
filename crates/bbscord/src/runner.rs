@@ -1371,6 +1371,11 @@ pub async fn run_interactive(
                             debouncer.commit_immediate(geom);
                             let _ = clear_fullscreen_without_dsr(&mut terminal);
                         }
+                        if app.store.connection != bbs_core::ConnectionState::Ready
+                            && let Some(ref gw) = services.gateway
+                        {
+                            let _ = gw.reconnect_now();
+                        }
                     }
                     Some(TerminalSignal::Terminate) => {
                         should_quit = true;
@@ -1509,6 +1514,11 @@ pub async fn run_interactive(
                     let _ = tty_guard.refresh_modes();
                     media.clear_encoded();
                     let _ = clear_fullscreen_without_dsr(&mut terminal);
+                    if app.store.connection != bbs_core::ConnectionState::Ready
+                        && let Some(ref gw) = services.gateway
+                    {
+                        let _ = gw.reconnect_now();
+                    }
                 }
                 Effect::Suspend => {
                     if let Ok(resume) = tty_guard.suspend() {

@@ -432,6 +432,8 @@ pub enum GatewayCommand {
         /// `true` to pause video transmission, `false` to resume.
         paused: bool,
     },
+    /// Wake an in-progress reconnect backoff sleep and reconnect immediately.
+    ReconnectNow,
     /// Gracefully close the Gateway connection and terminate the run loop.
     Shutdown,
 }
@@ -587,6 +589,11 @@ impl GatewayHandle {
         })
     }
 
+    /// Interrupt any reconnect backoff sleep and trigger an immediate reconnect attempt.
+    pub fn reconnect_now(&self) -> CoreResult<()> {
+        self.send(GatewayCommand::ReconnectNow)
+    }
+
     /// Gracefully shut down the Gateway loop.
     pub fn shutdown(&self) -> CoreResult<()> {
         self.send(GatewayCommand::Shutdown)
@@ -731,7 +738,7 @@ pub fn serialize_gateway_command(cmd: &GatewayCommand) -> CoreResult<Option<Stri
                 "paused": paused
             }
         }),
-        GatewayCommand::Shutdown => return Ok(None),
+        GatewayCommand::ReconnectNow | GatewayCommand::Shutdown => return Ok(None),
     };
 
     serde_json::to_string(&value)
@@ -2073,6 +2080,30 @@ impl fmt::Debug for DiscordGateway {
     }
 }
 
+/// Maximum wall-clock wait for a single WebSocket TCP + TLS + HTTP 101 upgrade handshake.
+const GATEWAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Maximum wall-clock wait for a single outbound WebSocket frame write before treating the
+/// socket as wedged and reconnecting.
+const GATEWAY_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Upper bound on waiting for a `HEARTBEAT_ACK` after sending `Op 1` before declaring a zombie
+/// socket and reconnecting (bounded below by the server's `heartbeat_interval` for fast tests).
+const GATEWAY_ACK_TIMEOUT_CAP: Duration = Duration::from_secs(15);
+
+/// Validate that a server-provided `resume_gateway_url` is a usable `ws://` or `wss://` endpoint.
+fn valid_resume_gateway_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "ws" | "wss") || parsed.host_str().is_none() {
+        return None;
+    }
+    Some(normalize_gateway_url(trimmed))
+}
+
 impl DiscordGateway {
     /// Create a [`DiscordGateway`] runner and its cloneable [`GatewayHandle`].
     #[must_use]
@@ -2103,21 +2134,23 @@ impl DiscordGateway {
 
     /// Run the Gateway connection loop until [`GatewayCommand::Shutdown`] or a fatal auth error.
     pub async fn run(mut self) -> CoreResult<()> {
-        let ws_client = self.fingerprint.build_websocket_client()?;
+        let mut ws_client = self.fingerprint.build_websocket_client()?;
         let mut backoff = self.config.initial_reconnect_backoff;
+        let mut consecutive_resume_failures: u32 = 0;
 
         loop {
             let should_resume =
                 self.state.session_id.is_some() && self.state.sequence.is_some();
-            let target_url = if should_resume {
+            let custom_resume_url = if should_resume {
                 self.state
                     .resume_gateway_url
                     .as_deref()
-                    .map(normalize_gateway_url)
-                    .unwrap_or_else(|| self.config.gateway_url.clone())
+                    .and_then(valid_resume_gateway_url)
             } else {
-                self.config.gateway_url.clone()
+                None
             };
+            let using_resume_url = custom_resume_url.is_some();
+            let target_url = custom_resume_url.unwrap_or_else(|| self.config.gateway_url.clone());
 
             let _ = self.events_tx.send(BackendEvent::ConnectionChanged {
                 state: if should_resume {
@@ -2147,9 +2180,46 @@ impl DiscordGateway {
                     return Err(err);
                 }
                 SessionExit::Reconnect {
-                    reset_backoff,
+                    mut reset_backoff,
                     min_delay,
+                    established_ready,
+                    rebuild_client,
                 } => {
+                    if established_ready {
+                        consecutive_resume_failures = 0;
+                    } else if should_resume {
+                        consecutive_resume_failures = consecutive_resume_failures.saturating_add(1);
+                        if using_resume_url {
+                            // Shard-pinned `resume_gateway_url` can go unreachable after Wi-Fi/VPN
+                            // switches, sleep, or edge restarts; immediately fall back to the
+                            // primary Gateway endpoint without compounding backoff.
+                            warn!(
+                                "resume_gateway_url failed; falling back to primary gateway URL"
+                            );
+                            self.state.resume_gateway_url = None;
+                            reset_backoff = true;
+                        }
+                        if consecutive_resume_failures >= 2 {
+                            // Repeated resume failures indicate an expired/unrecoverable session;
+                            // reset session state so the next connect runs a fresh IDENTIFY.
+                            warn!(
+                                failures = consecutive_resume_failures,
+                                "repeated RESUME failures; resetting session for fresh IDENTIFY"
+                            );
+                            self.state.session_id = None;
+                            self.state.resume_gateway_url = None;
+                            self.state.sequence = None;
+                            consecutive_resume_failures = 0;
+                        }
+                    }
+
+                    if rebuild_client {
+                        match self.fingerprint.build_websocket_client() {
+                            Ok(fresh) => ws_client = fresh,
+                            Err(err) => warn!("failed to rebuild fresh WebSocket client: {err}"),
+                        }
+                    }
+
                     if reset_backoff {
                         backoff = self.config.initial_reconnect_backoff;
                     }
@@ -2160,32 +2230,48 @@ impl DiscordGateway {
                         detail: Some(format!("reconnecting in {}ms", delay.as_millis())),
                     });
 
-                    // Allow Shutdown to interrupt reconnect sleep immediately.
-                    tokio::select! {
-                        _ = tokio::time::sleep(delay) => {}
-                        maybe_cmd = self.cmd_rx.recv() => {
-                            if matches!(maybe_cmd, None | Some(GatewayCommand::Shutdown)) {
-                                return Ok(());
-                            }
+                    // Sleep until backoff deadline, interrupting immediately on Shutdown or
+                    // explicit ReconnectNow while ignoring queued app commands so they cannot
+                    // cause tight retry spin-loops.
+                    let deadline = tokio::time::Instant::now() + delay;
+                    let mut forced_now = false;
+                    loop {
+                        tokio::select! {
+                            _ = tokio::time::sleep_until(deadline) => break,
+                            maybe_cmd = self.cmd_rx.recv() => match maybe_cmd {
+                                None | Some(GatewayCommand::Shutdown) => return Ok(()),
+                                Some(GatewayCommand::ReconnectNow) => {
+                                    forced_now = true;
+                                    break;
+                                }
+                                Some(_) => {}
+                            },
                         }
                     }
 
-                    backoff = (backoff.saturating_mul(2)).min(self.config.max_reconnect_backoff);
+                    backoff = if forced_now {
+                        self.config.initial_reconnect_backoff
+                    } else {
+                        (backoff.saturating_mul(2)).min(self.config.max_reconnect_backoff)
+                    };
                 }
             }
         }
     }
 
     async fn run_single_session(&mut self, ws_client: &wreq::Client, url: &str) -> SessionExit {
-        let ws_resp = match ws_client
-            .websocket(url)
-            .header(header::ORIGIN, DISCORD_ORIGIN)
-            .header(header::USER_AGENT, self.fingerprint.user_agent())
-            .send()
-            .await
+        let ws_resp = match tokio::time::timeout(
+            GATEWAY_HANDSHAKE_TIMEOUT,
+            ws_client
+                .websocket(url)
+                .header(header::ORIGIN, DISCORD_ORIGIN)
+                .header(header::USER_AGENT, self.fingerprint.user_agent())
+                .send(),
+        )
+        .await
         {
-            Ok(resp) => resp,
-            Err(err) => {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(err)) => {
                 warn!("gateway connect error: {err}");
                 let _ = self.events_tx.send(BackendEvent::ErrorBanner {
                     scope: "gateway".to_owned(),
@@ -2195,13 +2281,33 @@ impl DiscordGateway {
                 return SessionExit::Reconnect {
                     reset_backoff: false,
                     min_delay: None,
+                    established_ready: false,
+                    rebuild_client: true,
+                };
+            }
+            Err(_) => {
+                warn!("gateway connect timed out after {}s", GATEWAY_HANDSHAKE_TIMEOUT.as_secs());
+                let _ = self.events_tx.send(BackendEvent::ErrorBanner {
+                    scope: "gateway".to_owned(),
+                    message: format!(
+                        "gateway connect error: handshake timed out after {}s",
+                        GATEWAY_HANDSHAKE_TIMEOUT.as_secs()
+                    ),
+                    recoverable: true,
+                });
+                return SessionExit::Reconnect {
+                    reset_backoff: false,
+                    min_delay: None,
+                    established_ready: false,
+                    rebuild_client: true,
                 };
             }
         };
 
-        let ws = match ws_resp.into_websocket().await {
-            Ok(ws) => ws,
-            Err(err) => {
+        let ws = match tokio::time::timeout(GATEWAY_HANDSHAKE_TIMEOUT, ws_resp.into_websocket()).await
+        {
+            Ok(Ok(ws)) => ws,
+            Ok(Err(err)) => {
                 warn!("gateway websocket upgrade error: {err}");
                 let _ = self.events_tx.send(BackendEvent::ErrorBanner {
                     scope: "gateway".to_owned(),
@@ -2211,6 +2317,22 @@ impl DiscordGateway {
                 return SessionExit::Reconnect {
                     reset_backoff: false,
                     min_delay: None,
+                    established_ready: false,
+                    rebuild_client: true,
+                };
+            }
+            Err(_) => {
+                warn!("gateway websocket upgrade timed out");
+                let _ = self.events_tx.send(BackendEvent::ErrorBanner {
+                    scope: "gateway".to_owned(),
+                    message: "gateway upgrade error: timed out".to_owned(),
+                    recoverable: true,
+                });
+                return SessionExit::Reconnect {
+                    reset_backoff: false,
+                    min_delay: None,
+                    established_ready: false,
+                    rebuild_client: true,
                 };
             }
         };
@@ -2219,6 +2341,7 @@ impl DiscordGateway {
         let mut inflater = ZlibStreamInflater::default();
         let mut heartbeat_period: Option<Duration> = None;
         let mut next_heartbeat_at: Option<tokio::time::Instant> = None;
+        let mut ack_deadline: Option<tokio::time::Instant> = None;
         let mut awaiting_ack = false;
         let mut last_heartbeat_sent: Option<Instant> = None;
         let mut established_ready = false;
@@ -2233,19 +2356,43 @@ impl DiscordGateway {
                     }
                 } => LoopEvent::HeartbeatTick,
 
+                _ = async {
+                    if let Some(deadline) = ack_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => LoopEvent::AckTimeout,
+
                 cmd = self.cmd_rx.recv() => LoopEvent::Command(cmd),
 
                 frame = ws_stream.next() => LoopEvent::WsFrame(frame),
             };
 
             match next_event {
-                LoopEvent::HeartbeatTick => {
+                LoopEvent::AckTimeout => {
                     if awaiting_ack {
                         warn!("gateway heartbeat ACK timeout; closing zombie connection to resume");
-                        let _ = ws_sink.close().await;
+                        let _ = tokio::time::timeout(Duration::from_secs(2), ws_sink.close()).await;
                         return SessionExit::Reconnect {
                             reset_backoff: established_ready,
                             min_delay: None,
+                            established_ready,
+                            rebuild_client: true,
+                        };
+                    }
+                    ack_deadline = None;
+                }
+
+                LoopEvent::HeartbeatTick => {
+                    if awaiting_ack {
+                        warn!("gateway heartbeat ACK timeout; closing zombie connection to resume");
+                        let _ = tokio::time::timeout(Duration::from_secs(2), ws_sink.close()).await;
+                        return SessionExit::Reconnect {
+                            reset_backoff: established_ready,
+                            min_delay: None,
+                            established_ready,
+                            rebuild_client: true,
                         };
                     }
 
@@ -2253,39 +2400,93 @@ impl DiscordGateway {
                         return SessionExit::Reconnect {
                             reset_backoff: established_ready,
                             min_delay: None,
+                            established_ready,
+                            rebuild_client: false,
                         };
                     };
-                    if let Err(err) = ws_sink.send(wreq::Message::text(hb_json)).await {
-                        warn!("gateway heartbeat send failed: {err}");
-                        return SessionExit::Reconnect {
-                            reset_backoff: established_ready,
-                            min_delay: None,
-                        };
+                    match tokio::time::timeout(
+                        GATEWAY_SEND_TIMEOUT,
+                        ws_sink.send(wreq::Message::text(hb_json)),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            warn!("gateway heartbeat send failed: {err}");
+                            return SessionExit::Reconnect {
+                                reset_backoff: established_ready,
+                                min_delay: None,
+                                established_ready,
+                                rebuild_client: true,
+                            };
+                        }
+                        Err(_) => {
+                            warn!("gateway heartbeat send timed out; reconnecting");
+                            return SessionExit::Reconnect {
+                                reset_backoff: established_ready,
+                                min_delay: None,
+                                established_ready,
+                                rebuild_client: true,
+                            };
+                        }
                     }
                     awaiting_ack = true;
                     last_heartbeat_sent = Some(Instant::now());
                     if let Some(period) = heartbeat_period {
-                        next_heartbeat_at = Some(tokio::time::Instant::now() + period);
+                        let now = tokio::time::Instant::now();
+                        next_heartbeat_at = Some(now + period);
+                        ack_deadline = Some(now + period.min(GATEWAY_ACK_TIMEOUT_CAP));
                     }
                 }
 
                 LoopEvent::Command(None | Some(GatewayCommand::Shutdown)) => {
-                    let _ = ws_sink.close().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), ws_sink.close()).await;
                     return SessionExit::Shutdown;
+                }
+
+                LoopEvent::Command(Some(GatewayCommand::ReconnectNow)) => {
+                    if !established_ready {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), ws_sink.close()).await;
+                        return SessionExit::Reconnect {
+                            reset_backoff: true,
+                            min_delay: None,
+                            established_ready: false,
+                            rebuild_client: true,
+                        };
+                    }
                 }
 
                 LoopEvent::Command(Some(cmd)) => match serialize_gateway_command(&cmd) {
                     Ok(Some(json)) => {
-                        if let Err(err) = ws_sink.send(wreq::Message::text(json)).await {
-                            warn!("gateway outbound command send failed: {err}");
-                            return SessionExit::Reconnect {
-                                reset_backoff: established_ready,
-                                min_delay: None,
-                            };
+                        match tokio::time::timeout(
+                            GATEWAY_SEND_TIMEOUT,
+                            ws_sink.send(wreq::Message::text(json)),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => {
+                                warn!("gateway outbound command send failed: {err}");
+                                return SessionExit::Reconnect {
+                                    reset_backoff: established_ready,
+                                    min_delay: None,
+                                    established_ready,
+                                    rebuild_client: true,
+                                };
+                            }
+                            Err(_) => {
+                                warn!("gateway outbound command send timed out; reconnecting");
+                                return SessionExit::Reconnect {
+                                    reset_backoff: established_ready,
+                                    min_delay: None,
+                                    established_ready,
+                                    rebuild_client: true,
+                                };
+                            }
                         }
                     }
                     Ok(None) => {
-                        let _ = ws_sink.close().await;
+                        let _ = tokio::time::timeout(Duration::from_secs(2), ws_sink.close()).await;
                         return SessionExit::Shutdown;
                     }
                     Err(err) => {
@@ -2298,6 +2499,8 @@ impl DiscordGateway {
                     return SessionExit::Reconnect {
                         reset_backoff: established_ready,
                         min_delay: None,
+                        established_ready,
+                        rebuild_client: true,
                     };
                 }
 
@@ -2306,6 +2509,8 @@ impl DiscordGateway {
                     return SessionExit::Reconnect {
                         reset_backoff: established_ready,
                         min_delay: None,
+                        established_ready,
+                        rebuild_client: true,
                     };
                 }
 
@@ -2316,16 +2521,24 @@ impl DiscordGateway {
                             Ok(None) => continue,
                             Err(err) => {
                                 warn!("gateway zlib-stream decode error: {err}");
-                                let _ = ws_sink.close().await;
+                                let _ =
+                                    tokio::time::timeout(Duration::from_secs(2), ws_sink.close())
+                                        .await;
                                 return SessionExit::Reconnect {
                                     reset_backoff: false,
                                     min_delay: None,
+                                    established_ready,
+                                    rebuild_client: true,
                                 };
                             }
                         },
                         wreq::Message::Text(text) => text.as_bytes().to_vec(),
                         wreq::Message::Ping(payload) => {
-                            let _ = ws_sink.send(wreq::Message::Pong(payload)).await;
+                            let _ = tokio::time::timeout(
+                                GATEWAY_SEND_TIMEOUT,
+                                ws_sink.send(wreq::Message::Pong(payload)),
+                            )
+                            .await;
                             continue;
                         }
                         wreq::Message::Pong(_) => continue,
@@ -2383,6 +2596,7 @@ impl DiscordGateway {
                                 let initial_delay = period.mul_f64(jitter.clamp(0.01, 1.0));
                                 heartbeat_period = Some(period);
                                 next_heartbeat_at = Some(tokio::time::Instant::now() + initial_delay);
+                                ack_deadline = None;
                                 awaiting_ack = false;
 
                                 let handshake_json = if let (Some(session_id), Some(seq)) =
@@ -2399,16 +2613,34 @@ impl DiscordGateway {
 
                                 match handshake_json {
                                     Ok(secret_payload) => {
-                                        let send_res = ws_sink
-                                            .send(wreq::Message::text(secret_payload.as_str().to_owned()))
-                                            .await;
+                                        let send_res = tokio::time::timeout(
+                                            GATEWAY_SEND_TIMEOUT,
+                                            ws_sink.send(wreq::Message::text(
+                                                secret_payload.as_str().to_owned(),
+                                            )),
+                                        )
+                                        .await;
                                         drop(secret_payload);
-                                        if let Err(err) = send_res {
-                                            warn!("gateway handshake send failed: {err}");
-                                            return SessionExit::Reconnect {
-                                                reset_backoff: false,
-                                                min_delay: None,
-                                            };
+                                        match send_res {
+                                            Ok(Ok(())) => {}
+                                            Ok(Err(err)) => {
+                                                warn!("gateway handshake send failed: {err}");
+                                                return SessionExit::Reconnect {
+                                                    reset_backoff: false,
+                                                    min_delay: None,
+                                                    established_ready: false,
+                                                    rebuild_client: true,
+                                                };
+                                            }
+                                            Err(_) => {
+                                                warn!("gateway handshake send timed out");
+                                                return SessionExit::Reconnect {
+                                                    reset_backoff: false,
+                                                    min_delay: None,
+                                                    established_ready: false,
+                                                    rebuild_client: true,
+                                                };
+                                            }
                                         }
                                     }
                                     Err(err) => return SessionExit::Fatal(err),
@@ -2416,13 +2648,24 @@ impl DiscordGateway {
                             }
                             GatewayControl::SendHeartbeatNow => {
                                 if let Ok(hb) = build_heartbeat_payload(self.state.sequence) {
-                                    let _ = ws_sink.send(wreq::Message::text(hb)).await;
+                                    let _ = tokio::time::timeout(
+                                        GATEWAY_SEND_TIMEOUT,
+                                        ws_sink.send(wreq::Message::text(hb)),
+                                    )
+                                    .await;
                                     awaiting_ack = true;
                                     last_heartbeat_sent = Some(Instant::now());
+                                    if let Some(period) = heartbeat_period {
+                                        ack_deadline = Some(
+                                            tokio::time::Instant::now()
+                                                + period.min(GATEWAY_ACK_TIMEOUT_CAP),
+                                        );
+                                    }
                                 }
                             }
                             GatewayControl::HeartbeatAck => {
                                 awaiting_ack = false;
+                                ack_deadline = None;
                                 let latency_ms = last_heartbeat_sent.map(|sent| {
                                     u32::try_from(sent.elapsed().as_millis()).unwrap_or(u32::MAX)
                                 });
@@ -2438,14 +2681,20 @@ impl DiscordGateway {
                                 });
                             }
                             GatewayControl::Reconnect { .. } => {
-                                let _ = ws_sink.close().await;
+                                let _ =
+                                    tokio::time::timeout(Duration::from_secs(2), ws_sink.close())
+                                        .await;
                                 return SessionExit::Reconnect {
                                     reset_backoff: established_ready,
                                     min_delay: None,
+                                    established_ready,
+                                    rebuild_client: false,
                                 };
                             }
                             GatewayControl::InvalidSession { resumable } => {
-                                let _ = ws_sink.close().await;
+                                let _ =
+                                    tokio::time::timeout(Duration::from_secs(2), ws_sink.close())
+                                        .await;
                                 let min_delay = if resumable {
                                     None
                                 } else {
@@ -2454,6 +2703,8 @@ impl DiscordGateway {
                                 return SessionExit::Reconnect {
                                     reset_backoff: false,
                                     min_delay,
+                                    established_ready: false,
+                                    rebuild_client: false,
                                 };
                             }
                         }
@@ -2466,6 +2717,7 @@ impl DiscordGateway {
 
 enum LoopEvent {
     HeartbeatTick,
+    AckTimeout,
     Command(Option<GatewayCommand>),
     WsFrame(Option<Result<wreq::Message, wreq::Error>>),
 }
@@ -2476,15 +2728,27 @@ enum SessionExit {
     Reconnect {
         reset_backoff: bool,
         min_delay: Option<Duration>,
+        established_ready: bool,
+        rebuild_client: bool,
     },
 }
 
-fn compact_gateway_error(prefix: &str, err: &dyn fmt::Display) -> String {
-    let raw = err.to_string();
-    let single_line: String = raw
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+fn compact_gateway_error(prefix: &str, err: &dyn std::error::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut current = err.source();
+    let mut depth = 0usize;
+    while let Some(src) = current
+        && depth < 3
+    {
+        let text = src.to_string();
+        if !parts.last().is_some_and(|prev| prev.contains(&text)) {
+            parts.push(text);
+        }
+        current = src.source();
+        depth += 1;
+    }
+    let raw = parts.join(": ");
+    let single_line: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let clipped: String = single_line.chars().take(120).collect();
     if single_line.chars().count() > 120 {
         format!("{prefix}: {clipped}…")
@@ -2511,11 +2775,27 @@ fn classify_close_code(
             SessionExit::Reconnect {
                 reset_backoff: established_ready,
                 min_delay: None,
+                established_ready,
+                rebuild_client: false,
+            }
+        }
+        // Clean server close 1000/1001 invalidates session if we never completed RESUMED/READY.
+        Some(1000 | 1001) if !established_ready => {
+            state.session_id = None;
+            state.resume_gateway_url = None;
+            state.sequence = None;
+            SessionExit::Reconnect {
+                reset_backoff: false,
+                min_delay: None,
+                established_ready: false,
+                rebuild_client: true,
             }
         }
         _ => SessionExit::Reconnect {
             reset_backoff: established_ready,
             min_delay: None,
+            established_ready,
+            rebuild_client: !established_ready,
         },
     }
 }

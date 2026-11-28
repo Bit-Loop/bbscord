@@ -755,6 +755,8 @@ impl DiscordFingerprint {
             .emulation(emulation)
             .cookie_provider(Arc::clone(&self.cookie_jar))
             .connect_timeout(self.config.connect_timeout)
+            .pool_max_idle_per_host(0)
+            .tcp_keepalive(Some(Duration::from_secs(30)))
             .build()
             .map_err(|err| CoreError::Network(format!("build wreq WebSocket client: {err}")))
     }

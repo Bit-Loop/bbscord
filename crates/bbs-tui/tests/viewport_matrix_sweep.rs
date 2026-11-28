@@ -1452,3 +1452,44 @@ fn shift_v_shows_active_other_device_dm_call_and_transfers_without_ringing() {
         "v inside Modal::Voice when attached must still open DAVE verification:\n{dave_screen}"
     );
 }
+
+#[test]
+fn gateway_error_banner_clears_on_ready_and_esc_dismisses_recoverable() {
+    let mut app = demo_app(ResolvedCharset::Utf8, false);
+    let _ = app.handle_event(bbs_core::BackendEvent::ErrorBanner {
+        scope: "gateway".to_string(),
+        message: "gateway connect error: connection refused".to_string(),
+        recoverable: true,
+    });
+    let with_err = common::dump(&render(&mut app, 120, 36));
+    assert!(
+        with_err.contains("gateway connect error"),
+        "gateway error banner must be visible while disconnected:\n{with_err}"
+    );
+
+    // Once the Gateway reconnects (`ConnectionState::Ready`), stale gateway banners auto-clear.
+    let _ = app.handle_event(bbs_core::BackendEvent::ConnectionChanged {
+        state: bbs_core::ConnectionState::Ready,
+        latency_ms: Some(22),
+        detail: Some("session resumed".to_string()),
+    });
+    let after_ready = common::dump(&render(&mut app, 120, 36));
+    assert!(
+        !after_ready.contains("gateway connect error"),
+        "stale gateway banner must clear automatically on ConnectionState::Ready:\n{after_ready}"
+    );
+
+    // Pressing Esc in NORMAL mode with no selection clears recoverable banners cleanly.
+    let _ = app.handle_event(bbs_core::BackendEvent::ErrorBanner {
+        scope: "action".to_string(),
+        message: "transient warning".to_string(),
+        recoverable: true,
+    });
+    assert_eq!(app.store.banners.len(), 1);
+    app.selected = None;
+    let _ = app.handle_key(key(KeyCode::Esc));
+    assert!(
+        app.store.banners.is_empty(),
+        "Esc in NORMAL mode should dismiss recoverable banners"
+    );
+}

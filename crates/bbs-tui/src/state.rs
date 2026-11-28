@@ -402,6 +402,10 @@ impl Store {
                 state, latency_ms, ..
             } => {
                 self.connection = state;
+                if state == ConnectionState::Ready {
+                    self.banners
+                        .retain(|b| !(b.recoverable && b.scope == "gateway"));
+                }
                 if let Some(l) = latency_ms {
                     self.latency.push_back(l);
                     while self.latency.len() > LATENCY_HISTORY {
@@ -415,6 +419,8 @@ impl Store {
                 guild_folders,
                 dm_channels,
             } => {
+                self.banners
+                    .retain(|b| !(b.recoverable && b.scope == "gateway"));
                 self.remember_user(&current_user);
                 self.me = Some(current_user);
                 self.guilds = guilds;

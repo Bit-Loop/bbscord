@@ -2373,7 +2373,11 @@ impl App {
             }
             KeyCode::Enter => return self.normal_enter(),
             KeyCode::Esc => {
-                self.selected = None;
+                if self.selected.is_some() {
+                    self.selected = None;
+                } else {
+                    self.store.banners.retain(|b| !b.recoverable);
+                }
                 return;
             }
             KeyCode::Delete => {
