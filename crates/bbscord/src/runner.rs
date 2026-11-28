@@ -17,8 +17,8 @@ use bbs_runtime_term::{
     MediaEncodeRequest, MediaEncoderPool, MediaFitMode, MediaRenderer, MediaWidget, ProbeOptions,
     ProbeReport, PtyBandwidthGovernor, RenderedMedia, RenderedMediaFrame, ResizeDebouncer,
     ScrollProxyDebouncer, TerminalEnv, TerminalSignal, TtyGuard, TtyGuardConfig,
-    install_panic_hook, kitty_delete_image_data_seq_for, negotiate_capabilities,
-    normalize_key_event, probe_terminal_async, query_stdout_winsize,
+    install_panic_hook, kitty_delete_all_data_seq_for, kitty_delete_image_data_seq_for,
+    negotiate_capabilities, normalize_key_event, probe_terminal_async, query_stdout_winsize,
 };
 use bbs_tui::theme::{ThemeCatalog, ThemeDirs};
 use bbs_tui::{App, Effect, ImageSlot, Mode, TuiConfig};
@@ -77,6 +77,17 @@ struct MediaCoordinator {
     encoded: HashMap<EncodedCacheKey, CachedEncodedFrame>,
     active_slot_urls: HashSet<String>,
     pending_kitty_deletes: Vec<u32>,
+    /// Active `KittyDirect` placements currently displayed on the terminal's graphics layer
+    /// (`(kitty_id, screen_rect)`), tracked explicitly so moves, scrolls, media switches, GIF
+    /// frame advances, modal occlusion, and HalfBlock proxy swaps immediately delete stale
+    /// placements instead of stacking ghosts over text (Konsole / WezTerm).
+    active_direct_placements: Vec<(u32, Rect)>,
+    /// Desired `KittyDirect` placements staged during `overlay_pixel_slots` for out-of-band
+    /// emission immediately after `terminal.draw(...)` (inside DEC Mode 2026 sync).
+    desired_direct_placements: Vec<(u32, Rect, String)>,
+    /// Set on resize, `Ctrl+L` repaint, `SIGCONT`, theme switch, or `clear_encoded` to force a
+    /// clean `a=d,d=A,q=2` sweep and full redraw of visible `KittyDirect` placements.
+    pending_direct_clear_all: bool,
     access_seq: u64,
     in_flight: HashSet<String>,
     failed_urls: HashMap<String, Instant>,
@@ -136,6 +147,9 @@ impl MediaCoordinator {
             encoded: HashMap::new(),
             active_slot_urls: HashSet::new(),
             pending_kitty_deletes: Vec::new(),
+            active_direct_placements: Vec::new(),
+            desired_direct_placements: Vec::new(),
+            pending_direct_clear_all: false,
             access_seq: 0,
             in_flight: HashSet::new(),
             failed_urls: HashMap::new(),
@@ -162,15 +176,43 @@ impl MediaCoordinator {
         if frame.emitted
             && let Some(id) = frame.media.kitty_id()
         {
+            // `KittyDirect` frees non-visible placements via `a=d,d=I` / `d=A` as soon as they
+            // leave the screen, so only queue an eviction delete if `id` is still live on screen.
+            if matches!(frame.media, RenderedMedia::KittyDirect(_))
+                && !self
+                    .active_direct_placements
+                    .iter()
+                    .any(|(active_id, _)| *active_id == id)
+            {
+                return;
+            }
             self.pending_kitty_deletes.push(id);
         }
     }
 
+    fn invalidate_direct_placements(&mut self) {
+        if self.renderer.tier() == GraphicsTier::KittyDirect {
+            self.active_direct_placements.clear();
+            self.desired_direct_placements.clear();
+            self.pending_direct_clear_all = true;
+        }
+    }
+
     fn drain_kitty_delete_sequences(&mut self) -> Vec<u8> {
-        if self.pending_kitty_deletes.is_empty() {
+        let need_direct_wipe = self.renderer.tier() == GraphicsTier::KittyDirect
+            && (!self.active_direct_placements.is_empty() || self.pending_direct_clear_all);
+        if !need_direct_wipe && self.pending_kitty_deletes.is_empty() {
             return Vec::new();
         }
-        let mut out = Vec::with_capacity(self.pending_kitty_deletes.len() * 32);
+        let mut out = Vec::with_capacity(self.pending_kitty_deletes.len() * 32 + 32);
+        if need_direct_wipe {
+            out.extend_from_slice(kitty_delete_all_data_seq_for(self.tmux_passthrough));
+            self.active_direct_placements.clear();
+            self.desired_direct_placements.clear();
+            self.pending_direct_clear_all = false;
+            self.pending_kitty_deletes.clear();
+            return out;
+        }
         for id in self.pending_kitty_deletes.drain(..) {
             out.extend_from_slice(
                 kitty_delete_image_data_seq_for(id, self.tmux_passthrough).as_bytes(),
@@ -179,11 +221,140 @@ impl MediaCoordinator {
         out
     }
 
+    /// Build the post-`terminal.draw` escape byte stream reconciling out-of-band `KittyDirect`
+    /// placements (`a=d` + cursor-positioned `a=T`) and draining any deferred `KittyPlaceholder`
+    /// eviction deletes, while preserving/restoring the terminal cursor position.
+    fn drain_post_draw_sequences(&mut self, cursor: Option<(u16, u16)>) -> Vec<u8> {
+        use std::fmt::Write as _;
+
+        if self.renderer.tier() != GraphicsTier::KittyDirect {
+            return self.drain_kitty_delete_sequences();
+        }
+
+        let desired = std::mem::take(&mut self.desired_direct_placements);
+
+        // If nothing is visible on the direct graphics layer, perform a clean global `d=A` sweep
+        // whenever anything was previously placed or invalidated (e.g., entering HalfBlock scroll
+        // proxy, opening a full-screen modal, switching channels, or resizing).
+        if desired.is_empty() {
+            let mut out = Vec::new();
+            if !self.active_direct_placements.is_empty() || self.pending_direct_clear_all {
+                out.extend_from_slice(kitty_delete_all_data_seq_for(self.tmux_passthrough));
+                self.active_direct_placements.clear();
+                self.pending_direct_clear_all = false;
+                self.pending_kitty_deletes.clear();
+            } else if !self.pending_kitty_deletes.is_empty() {
+                for id in self.pending_kitty_deletes.drain(..) {
+                    out.extend_from_slice(
+                        kitty_delete_image_data_seq_for(id, self.tmux_passthrough).as_bytes(),
+                    );
+                }
+            }
+            return out;
+        }
+
+        let mut out = Vec::new();
+        let mut deleted_ids: HashSet<u32> = HashSet::new();
+
+        if self.pending_direct_clear_all {
+            out.extend_from_slice(kitty_delete_all_data_seq_for(self.tmux_passthrough));
+            self.pending_direct_clear_all = false;
+            self.pending_kitty_deletes.clear();
+            emit_direct_placements(&mut out, &desired, cursor);
+            self.active_direct_placements = desired.into_iter().map(|(id, r, _)| (id, r)).collect();
+            return out;
+        }
+
+        let desired_pairs: HashSet<(u32, Rect)> =
+            desired.iter().map(|(id, r, _)| (*id, *r)).collect();
+        let active_pairs: HashSet<(u32, Rect)> =
+            self.active_direct_placements.iter().copied().collect();
+
+        // Collect every active placement that disappeared, moved, resized, or changed image ID.
+        let mut stale_by_id: HashMap<u32, Vec<Rect>> = HashMap::new();
+        for &(id, rect) in &self.active_direct_placements {
+            if !desired_pairs.contains(&(id, rect)) {
+                stale_by_id.entry(id).or_default().push(rect);
+            }
+        }
+
+        // Any desired placement NOT already live at the exact same `(id, rect)` — or whose `id`
+        // is being deleted because another placement of that same `id` moved/disappeared — must
+        // be drawn in this pass.
+        let to_draw: Vec<(u32, Rect, String)> = desired
+            .iter()
+            .filter(|(id, rect, _)| {
+                !active_pairs.contains(&(*id, *rect)) || stale_by_id.contains_key(id)
+            })
+            .cloned()
+            .collect();
+
+        // Split stale IDs into:
+        // - `post_deletes`: replaced in-place at the EXACT same `Rect` by a *different* ID (e.g.
+        //   animated GIF frame N -> N+1), deleted AFTER drawing the new frame to prevent flicker.
+        // - `pre_deletes`: removed, moved, resized, or switched to a different box size, deleted
+        //   BEFORE drawing new placements so old graphics never show behind or beside new ones.
+        let mut pre_deletes: Vec<u32> = Vec::new();
+        let mut post_deletes: Vec<u32> = Vec::new();
+        for (old_id, old_rects) in &stale_by_id {
+            let still_drawn_same_id = to_draw.iter().any(|(id, _, _)| id == old_id);
+            let replaced_in_place = !still_drawn_same_id
+                && old_rects.len() == 1
+                && to_draw
+                    .iter()
+                    .any(|(new_id, new_rect, _)| new_id != old_id && *new_rect == old_rects[0]);
+            if replaced_in_place {
+                post_deletes.push(*old_id);
+            } else {
+                pre_deletes.push(*old_id);
+            }
+        }
+        pre_deletes.sort_unstable();
+        post_deletes.sort_unstable();
+
+        for id in pre_deletes {
+            out.extend_from_slice(
+                kitty_delete_image_data_seq_for(id, self.tmux_passthrough).as_bytes(),
+            );
+            deleted_ids.insert(id);
+        }
+
+        if !to_draw.is_empty() {
+            emit_direct_placements(&mut out, &to_draw, cursor);
+        }
+
+        for id in post_deletes {
+            out.extend_from_slice(
+                kitty_delete_image_data_seq_for(id, self.tmux_passthrough).as_bytes(),
+            );
+            deleted_ids.insert(id);
+        }
+
+        for id in self.pending_kitty_deletes.drain(..) {
+            if !deleted_ids.contains(&id)
+                && !desired_pairs.iter().any(|(did, _)| *did == id)
+                && deleted_ids.insert(id)
+            {
+                let mut seq = String::new();
+                let _ = write!(
+                    seq,
+                    "{}",
+                    kitty_delete_image_data_seq_for(id, self.tmux_passthrough)
+                );
+                out.extend_from_slice(seq.as_bytes());
+            }
+        }
+
+        self.active_direct_placements = desired.into_iter().map(|(id, r, _)| (id, r)).collect();
+        out
+    }
+
     fn clear_encoded(&mut self) {
         let old = std::mem::take(&mut self.encoded);
         for (_, entry) in old {
             self.queue_kitty_delete(&entry);
         }
+        self.invalidate_direct_placements();
         self.encoder.clear_in_flight();
         self.in_flight.clear();
         self.governor_deferred_at = None;
@@ -540,6 +711,8 @@ impl MediaCoordinator {
         is_resizing: bool,
         now: Instant,
     ) {
+        self.desired_direct_placements.clear();
+
         if matches!(
             self.renderer.tier(),
             GraphicsTier::HalfBlock | GraphicsTier::TextTagOnly
@@ -626,8 +799,13 @@ impl MediaCoordinator {
                     }
                 }
                 if entry.emitted {
-                    let widget = MediaWidget::new(&entry.media).with_skip_rows(skip_rows);
-                    ratatui::widgets::Widget::render(widget, slot.visible, buf);
+                    render_or_stage_slot_media(
+                        &entry.media,
+                        slot.visible,
+                        skip_rows,
+                        buf,
+                        &mut self.desired_direct_placements,
+                    );
                     rendered_current = true;
                 }
             } else {
@@ -680,12 +858,78 @@ impl MediaCoordinator {
                 })
                 .max_by_key(|(_, v)| v.last_used_seq)
             {
-                let widget = MediaWidget::new(&fallback.media).with_skip_rows(skip_rows);
-                ratatui::widgets::Widget::render(widget, slot.visible, buf);
+                render_or_stage_slot_media(
+                    &fallback.media,
+                    slot.visible,
+                    skip_rows,
+                    buf,
+                    &mut self.desired_direct_placements,
+                );
             }
         }
 
         self.governor_deferred_at = if any_deferred { Some(now) } else { None };
+    }
+}
+
+/// Render `media` into `buf` for cell-backed tiers (`KittyPlaceholder`, `HalfBlock`, `Sixel`,
+/// `ITerm2`, `TextTag`), or blank `slot_visible` cleanly and stage out-of-band emission for
+/// `KittyDirect` (Konsole / WezTerm) so Ratatui's cell diff and cursor tracker never desync.
+fn render_or_stage_slot_media(
+    media: &RenderedMedia,
+    slot_visible: Rect,
+    skip_rows: u16,
+    buf: &mut ratatui::buffer::Buffer,
+    desired_direct: &mut Vec<(u32, Rect, String)>,
+) {
+    if let RenderedMedia::KittyDirect(direct) = media {
+        for y in slot_visible.top()..slot_visible.bottom() {
+            for x in slot_visible.left()..slot_visible.right() {
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    let bg = cell.bg;
+                    cell.reset();
+                    cell.set_bg(bg);
+                }
+            }
+        }
+        if direct.size.width > 0 && direct.size.height > 0 {
+            let draw_w = slot_visible.width.min(direct.size.width);
+            let draw_h = slot_visible.height.min(direct.size.height);
+            let render_area = Rect::new(slot_visible.x, slot_visible.y, draw_w, draw_h);
+            desired_direct.push((direct.id, render_area, direct.payload.clone()));
+        }
+    } else {
+        let widget = MediaWidget::new(media).with_skip_rows(skip_rows);
+        ratatui::widgets::Widget::render(widget, slot_visible, buf);
+    }
+}
+
+/// Emit cursor-positioned `KittyDirect` APC placements wrapped in DECSC/DECRC (`\x1b7` .. `\x1b8`)
+/// plus explicit cursor restoration when `cursor` is `Some((x, y))`.
+fn emit_direct_placements(
+    out: &mut Vec<u8>,
+    placements: &[(u32, Rect, String)],
+    cursor: Option<(u16, u16)>,
+) {
+    use std::fmt::Write as _;
+
+    out.extend_from_slice(b"\x1b7");
+    let mut cup = String::with_capacity(16);
+    for (_, rect, payload) in placements {
+        cup.clear();
+        let row = u32::from(rect.y) + 1;
+        let col = u32::from(rect.x) + 1;
+        let _ = write!(cup, "\x1b[{row};{col}H");
+        out.extend_from_slice(cup.as_bytes());
+        out.extend_from_slice(payload.as_bytes());
+    }
+    out.extend_from_slice(b"\x1b8");
+    if let Some((cx, cy)) = cursor {
+        cup.clear();
+        let row = u32::from(cy) + 1;
+        let col = u32::from(cx) + 1;
+        let _ = write!(cup, "\x1b[{row};{col}H");
+        out.extend_from_slice(cup.as_bytes());
     }
 }
 
@@ -993,6 +1237,7 @@ pub async fn run_interactive(
     apply_initial_theme(&mut app, &catalog, &tui_cfg.theme);
 
     let mut persisted_theme = app.theme().name().to_string();
+    let mut last_rendered_theme = persisted_theme.clone();
     let mut media =
         MediaCoordinator::with_overrides(&probe_report, tui_cfg.graphics, tui_cfg.charset);
     let mut debouncer = ResizeDebouncer::with_default_window(probe_report.capabilities.geometry);
@@ -1009,6 +1254,13 @@ pub async fn run_interactive(
         media.ingest_decoded(&mut app);
         media.ingest_encoded();
 
+        // When the rendered theme changes (including live preview in F2/Ctrl+T), Ratatui repaints
+        // cell backgrounds everywhere — invalidate direct placements so they redraw cleanly on top.
+        if app.theme().name() != last_rendered_theme {
+            last_rendered_theme = app.theme().name().to_string();
+            media.invalidate_direct_placements();
+        }
+
         // Emit frame wrapped in DEC Mode 2026 synchronized output when supported.
         if sync_output {
             let mut out = io::stdout();
@@ -1016,9 +1268,11 @@ pub async fn run_interactive(
             let _ = out.flush();
         }
 
+        let mut final_cursor: Option<(u16, u16)> = None;
         terminal.draw(|frame| {
             let area = frame.area();
             let cursor = app.render_buffer(area, frame.buffer_mut());
+            final_cursor = cursor;
             let slots = app.image_slots().to_vec();
             media.overlay_pixel_slots(&slots, frame.buffer_mut(), debouncer.is_debouncing(), now);
             if let Some((x, y)) = cursor {
@@ -1026,14 +1280,15 @@ pub async fn run_interactive(
             }
         })?;
 
-        // Flush deferred Kitty image deletions (`a=d,d=I,i=<id>,q=2`) AFTER `terminal.draw` has
-        // replaced/cleared their placeholder cells (and before closing DEC Mode 2026) so no active
-        // cell ever references a deleted texture even on terminals without Mode 2026.
-        let kitty_deletes = media.drain_kitty_delete_sequences();
-        if sync_output || !kitty_deletes.is_empty() {
+        // Flush post-draw Kitty sequences AFTER `terminal.draw` (and before closing DEC Mode 2026):
+        // - `KittyPlaceholder`: deferred `a=d,d=I,i=<id>,q=2` eviction deletes after placeholders clear.
+        // - `KittyDirect` (Konsole / WezTerm): stale placement deletes + cursor-positioned `a=T`
+        //   placements with cursor restoration, completely out-of-band from Ratatui's cell diff.
+        let post_draw = media.drain_post_draw_sequences(final_cursor);
+        if sync_output || !post_draw.is_empty() {
             let mut out = io::stdout();
-            if !kitty_deletes.is_empty() {
-                let _ = out.write_all(&kitty_deletes);
+            if !post_draw.is_empty() {
+                let _ = out.write_all(&post_draw);
             }
             if sync_output {
                 let _ = out.write_all(bbs_runtime_term::tty_guard::END_SYNC_OUTPUT_SEQ);
@@ -1102,6 +1357,7 @@ pub async fn run_interactive(
                             app.cfg.cell_px = px;
                             media.set_cell_pixels(px);
                         }
+                        media.invalidate_direct_placements();
                         debouncer.on_resize_now(geom);
                         effects.extend(app.handle_resize(geom.cols, geom.rows));
                     }
@@ -1154,6 +1410,7 @@ pub async fn run_interactive(
                             app.cfg.cell_px = px;
                             media.set_cell_pixels(px);
                         }
+                        media.invalidate_direct_placements();
                         debouncer.on_resize_now(geom);
                         effects.extend(app.handle_resize(cols, rows));
                     }
@@ -2451,5 +2708,266 @@ mod tests {
 
         services.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn kitty_direct_konsole_placement_lifecycle_scroll_switch_gif_and_cursor() {
+        let env = TerminalEnv {
+            konsole_version: Some("240800".to_string()),
+            ..TerminalEnv::default()
+        };
+        let opts = ProbeOptions {
+            charset_override: CharsetMode::Utf8,
+            ..ProbeOptions::default()
+        };
+        let probe_resp = bbs_runtime_term::ProbeResponse {
+            kitty_graphics: true,
+            kitty_zlib_compression: true,
+            ..Default::default()
+        };
+        let report = negotiate_capabilities(
+            &env,
+            ViewportGeometry::new(100, 30),
+            bbs_runtime_term::GeometrySource::CliOverride,
+            &probe_resp,
+            &opts,
+            false,
+            true,
+        );
+        assert_eq!(report.capabilities.graphics_tier, GraphicsTier::KittyDirect);
+
+        let mut media = MediaCoordinator::new(&report);
+        let mut app = App::new(TuiConfig::default());
+
+        let make_frame = |r: u8, g: u8, b: u8| RgbaFrame {
+            width: 32,
+            height: 32,
+            delay_ms: 80,
+            pixels: [r, g, b, 255].repeat(32 * 32),
+        };
+        let gif_url = "https://cdn.example/konsole-cat.gif".to_string();
+        let gif_media = Arc::new(DecodedMedia::from_rgba_frames(
+            gif_url.clone(),
+            Some("konsole-cat.gif".to_string()),
+            32,
+            32,
+            vec![make_frame(200, 40, 40), make_frame(40, 200, 40)],
+        ));
+        let photo_url = "https://cdn.example/konsole-desk.png".to_string();
+        let photo_media = Arc::new(DecodedMedia::from_rgba_frames(
+            photo_url.clone(),
+            Some("konsole-desk.png".to_string()),
+            32,
+            32,
+            vec![make_frame(40, 40, 200)],
+        ));
+        assert!(media.apply_decoded_outcome(
+            (gif_url.clone(), Some(Arc::clone(&gif_media)), Vec::new()),
+            &mut app
+        ));
+        assert!(media.apply_decoded_outcome(
+            (photo_url.clone(), Some(Arc::clone(&photo_media)), Vec::new()),
+            &mut app
+        ));
+
+        let gif_f0 = media
+            .renderer
+            .render_frame(&gif_media, 0, 12, 6, MediaFitMode::ScaleToFit)
+            .expect("gif f0");
+        let gif_f1 = media
+            .renderer
+            .render_frame(&gif_media, 1, 12, 6, MediaFitMode::ScaleToFit)
+            .expect("gif f1");
+        let photo_f0 = media
+            .renderer
+            .render_frame(&photo_media, 0, 18, 8, MediaFitMode::ScaleToFit)
+            .expect("photo f0");
+        let gif_id0 = gif_f0.kitty_id().expect("gif_id0");
+        let gif_id1 = gif_f1.kitty_id().expect("gif_id1");
+        let photo_id = photo_f0.kitty_id().expect("photo_id");
+
+        media.encoded.insert(
+            (gif_url.clone(), 0, 12, 6, GraphicsTier::KittyDirect),
+            CachedEncodedFrame {
+                media: gif_f0,
+                is_animated: true,
+                emitted: true,
+                last_used_seq: 1,
+            },
+        );
+        media.encoded.insert(
+            (gif_url.clone(), 1, 12, 6, GraphicsTier::KittyDirect),
+            CachedEncodedFrame {
+                media: gif_f1,
+                is_animated: true,
+                emitted: true,
+                last_used_seq: 2,
+            },
+        );
+        media.encoded.insert(
+            (photo_url.clone(), 0, 18, 8, GraphicsTier::KittyDirect),
+            CachedEncodedFrame {
+                media: photo_f0,
+                is_animated: false,
+                emitted: true,
+                last_used_seq: 3,
+            },
+        );
+
+        let slot_gif = ImageSlot {
+            url: gif_url.clone(),
+            rect: Rect::new(4, 2, 12, 6),
+            visible: Rect::new(4, 2, 12, 6),
+            clip_top: 0,
+            animated: true,
+            focused: true,
+        };
+        let t0 = Instant::now();
+        // Prime geometry & settle past 150 ms scroll proxy window.
+        let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 100, 30));
+        media.overlay_pixel_slots(std::slice::from_ref(&slot_gif), &mut buf, false, t0);
+        let _ = media.drain_post_draw_sequences(None);
+
+        // 1. Initial settled KittyDirect render:
+        //    - Buffer cells must be clean blank spaces (NO APC string, NO Skip/ForcedWidth)
+        //      while preserving the pane's themed background color.
+        //    - Post-draw stream emits DECSC, CUP(row=3,col=5), `a=T,...,i=gif_id0`, DECRC, and
+        //      explicit composer cursor restore CUP(row=23,col=13).
+        let t1 = t0 + Duration::from_millis(250);
+        let mut buf1 = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 100, 30));
+        buf1[(4, 2)]
+            .set_symbol("X")
+            .set_bg(ratatui::style::Color::Rgb(16, 20, 24));
+        media.overlay_pixel_slots(std::slice::from_ref(&slot_gif), &mut buf1, false, t1);
+        let mut dirty_prev = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 100, 30));
+        dirty_prev[(4, 2)].set_symbol("X");
+        dirty_prev[(5, 2)].set_symbol("Y");
+        for y in 2..8 {
+            for x in 4..16 {
+                assert_eq!(buf1[(x, y)].symbol(), " ");
+            }
+        }
+        // Neither `(4, 2)` nor `(5, 2)` may be marked `Skip` or `ForcedWidth` — Ratatui's
+        // buffer diff must emit clean space updates for every previously dirty cell!
+        let diff_coords: Vec<(u16, u16)> = dirty_prev
+            .diff(&buf1)
+            .into_iter()
+            .map(|(x, y, _)| (x, y))
+            .collect();
+        assert!(diff_coords.contains(&(4, 2)));
+        assert!(diff_coords.contains(&(5, 2)));
+        assert_eq!(buf1[(4, 2)].bg, ratatui::style::Color::Rgb(16, 20, 24));
+
+        let seq1 = String::from_utf8(media.drain_post_draw_sequences(Some((12, 22)))).unwrap();
+        assert!(seq1.contains("\x1b7\x1b[3;5H"));
+        assert!(seq1.contains(&format!("i={gif_id0},")));
+        assert!(seq1.ends_with("\x1b8\x1b[23;13H"));
+
+        // 2. Unchanged steady-state frame emits ZERO post-draw bytes (no retransmit, no flicker).
+        media.overlay_pixel_slots(std::slice::from_ref(&slot_gif), &mut buf1, false, t1);
+        assert!(media.drain_post_draw_sequences(Some((12, 22))).is_empty());
+
+        // 3. In-place GIF frame swap at the exact same Rect draws frame 1 FIRST, then deletes
+        //    frame 0 via `a=d,d=I,i=gif_id0,q=2` (zero flicker AND zero frame stacking).
+        let _ = media.tick_animations(
+            std::slice::from_ref(&slot_gif),
+            &mut app,
+            t1 + Duration::from_millis(120),
+        );
+        let _ = media.tick_animations(
+            std::slice::from_ref(&slot_gif),
+            &mut app,
+            t1 + Duration::from_millis(240),
+        );
+        assert_eq!(media.players.get(&gif_url).map(GifAnimationPlayer::frame_index), Some(1));
+        media.overlay_pixel_slots(
+            std::slice::from_ref(&slot_gif),
+            &mut buf1,
+            false,
+            t1 + Duration::from_millis(250),
+        );
+        let seq_anim = String::from_utf8(media.drain_post_draw_sequences(None)).unwrap();
+        let draw_new_pos = seq_anim
+            .find(&format!("i={gif_id1},"))
+            .expect("must draw gif frame 1");
+        let del_old_pos = seq_anim
+            .find(&format!("\x1b_Ga=d,d=I,i={gif_id0},q=2\x1b\\"))
+            .expect("must delete previous gif frame 0");
+        assert!(
+            draw_new_pos < del_old_pos,
+            "same-rect GIF swap should draw new frame before deleting old frame"
+        );
+
+        // 4. Media deck switch to a different-sized photo (with settled clock) deletes the old
+        //    GIF placement BEFORE drawing the photo (preventing GIF-over-photo overlap).
+        let slot_photo = ImageSlot {
+            url: photo_url.clone(),
+            rect: Rect::new(4, 2, 18, 8),
+            visible: Rect::new(4, 2, 18, 8),
+            clip_top: 0,
+            animated: false,
+            focused: true,
+        };
+        media.last_slot_geom = vec![(photo_url.clone(), slot_photo.rect, slot_photo.visible)];
+        media.overlay_pixel_slots(
+            std::slice::from_ref(&slot_photo),
+            &mut buf1,
+            false,
+            t1 + Duration::from_millis(500),
+        );
+        let seq_switch = String::from_utf8(media.drain_post_draw_sequences(None)).unwrap();
+        let del_gif_pos = seq_switch
+            .find(&format!("\x1b_Ga=d,d=I,i={gif_id1},q=2\x1b\\"))
+            .expect("media switch must delete old gif placement");
+        let draw_photo_pos = seq_switch
+            .find(&format!("i={photo_id},"))
+            .expect("media switch must draw new photo");
+        assert!(
+            del_gif_pos < draw_photo_pos,
+            "different-sized media switch must delete old image before placing new image"
+        );
+
+        // 5. Scrolling / modal occlusion drops direct placements -> emits global `a=d,d=A,q=2`
+        //    immediately so zero ghost trails remain over scrolled chat text or modals.
+        let slot_scrolled = ImageSlot {
+            url: photo_url.clone(),
+            rect: Rect::new(4, 5, 18, 8),
+            visible: Rect::new(4, 5, 18, 8),
+            clip_top: 0,
+            animated: false,
+            focused: true,
+        };
+        let t_scroll = t1 + Duration::from_millis(600);
+        media.overlay_pixel_slots(
+            std::slice::from_ref(&slot_scrolled),
+            &mut buf1,
+            false,
+            t_scroll,
+        );
+        let seq_scroll = String::from_utf8(media.drain_post_draw_sequences(None)).unwrap();
+        assert_eq!(seq_scroll, "\x1b_Ga=d,d=A,q=2\x1b\\");
+
+        // After scroll settles (>150ms), emits ONLY the new settled coordinates (row 6, col 5).
+        media.overlay_pixel_slots(
+            std::slice::from_ref(&slot_scrolled),
+            &mut buf1,
+            false,
+            t_scroll + Duration::from_millis(250),
+        );
+        let seq_settled = String::from_utf8(media.drain_post_draw_sequences(None)).unwrap();
+        assert!(seq_settled.contains("\x1b[6;5H"));
+        assert!(seq_settled.contains(&format!("i={photo_id},")));
+
+        // 6. Resize/theme invalidation forces a clean `d=A` wipe + redraw of visible placements.
+        media.invalidate_direct_placements();
+        media.overlay_pixel_slots(
+            std::slice::from_ref(&slot_scrolled),
+            &mut buf1,
+            false,
+            t_scroll + Duration::from_millis(300),
+        );
+        let seq_inval = String::from_utf8(media.drain_post_draw_sequences(None)).unwrap();
+        assert!(seq_inval.starts_with("\x1b_Ga=d,d=A,q=2\x1b\\"));
+        assert!(seq_inval.contains(&format!("i={photo_id},")));
     }
 }

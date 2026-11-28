@@ -189,6 +189,14 @@ impl App {
     fn banner_count(&self, h: geometry::HProfile, v: geometry::VProfile) -> u16 {
         let bordered = v == geometry::VProfile::Tall && h >= geometry::HProfile::Standard;
         let ring = bordered && matches!(self.store.ring, CallRingState::IncomingRinging { .. });
+        let remote_call = bordered
+            && !ring
+            && self.store.voice.is_none()
+            && self.remote_call_info().is_some_and(|rc| {
+                rc.self_on_other_device
+                    || rc.outgoing_ring
+                    || self.active_channel == Some(rc.channel_id)
+            });
         let dave_degraded = self
             .store
             .voice
@@ -196,6 +204,7 @@ impl App {
             .is_some_and(|vc| matches!(vc.dave, bbs_core::DaveSessionState::Degraded { .. }));
         let err_banner = bordered && !self.store.banners.is_empty();
         u16::from(ring)
+            + u16::from(remote_call)
             + u16::from(dave_degraded)
             + u16::from(!self.composer.attachments.is_empty())
             + u16::from(err_banner)
@@ -447,6 +456,18 @@ impl App {
                 vpieces.push((flags, ctx.s(Role::Mention)));
             }
             segs.push((vpieces, 0));
+        } else if let Some(rc) = self.remote_call_info() {
+            let label = sanitize_single_line(&rc.channel_label);
+            let txt = if rc.self_on_other_device {
+                format!("{} {} (other device)", g.phone, label)
+            } else if rc.incoming_ring {
+                format!("{} {} ringing", g.phone, label)
+            } else if rc.outgoing_ring {
+                format!("{} {} calling…", g.phone, label)
+            } else {
+                format!("{} {} {}", g.phone, label, rc.participants.len())
+            };
+            segs.push((vec![(txt, ctx.s(Role::Hotkey))], 0));
         }
         // Unread.
         let (mut u, mut m) = self.store.dm_unread();
@@ -841,6 +862,37 @@ impl App {
             );
             let st = ctx
                 .s(Role::Mention)
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED);
+            draw::fill(buf, *r, st);
+            draw::put(buf, r.x, r.y, &ctx.n(&s), r.width, st);
+        } else if l.header.is_none()
+            && self.store.voice.is_none()
+            && let Some(rc) = self.remote_call_info()
+            && (rc.self_on_other_device
+                || rc.outgoing_ring
+                || self.active_channel == Some(rc.channel_id))
+            && let Some(r) = rows.next()
+        {
+            let label = sanitize_single_line(&rc.channel_label);
+            let s = if rc.self_on_other_device {
+                format!(
+                    "{} Active call on another device: {} ({}) - [v] transfer here  [V] voice",
+                    ctx.g.phone,
+                    label,
+                    rc.participants.len(),
+                )
+            } else if rc.outgoing_ring {
+                format!("{} Ringing {}… - [h] cancel", ctx.g.phone, label)
+            } else {
+                format!(
+                    "{} Active call in {} ({}) - [v] join  [V] voice",
+                    ctx.g.phone,
+                    label,
+                    rc.participants.len(),
+                )
+            };
+            let st = ctx
+                .s(Role::Hotkey)
                 .add_modifier(Modifier::BOLD | Modifier::REVERSED);
             draw::fill(buf, *r, st);
             draw::put(buf, r.x, r.y, &ctx.n(&s), r.width, st);

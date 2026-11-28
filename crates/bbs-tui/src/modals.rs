@@ -1621,8 +1621,14 @@ pub fn handle_key(app: &mut App, m: &mut Modal, k: KeyEvent) -> ModalOutcome {
                     app.decline();
                     return ModalOutcome::Close;
                 }
+                KeyCode::Char('a') if matches!(m, Modal::Voice) && app.store.voice.is_none() => {
+                    app.call();
+                }
                 KeyCode::Char('v') if matches!(m, Modal::Voice) => {
-                    return ModalOutcome::Replace(Box::new(Modal::Dave));
+                    if app.store.voice.is_some() {
+                        return ModalOutcome::Replace(Box::new(Modal::Dave));
+                    }
+                    app.join_or_transfer_voice();
                 }
                 KeyCode::Char('v') => {
                     // Mark the selected participant verified locally.
@@ -1636,6 +1642,9 @@ pub fn handle_key(app: &mut App, m: &mut Modal, k: KeyEvent) -> ModalOutcome {
                             app.dave_verified.insert(id);
                         }
                     }
+                }
+                KeyCode::Enter if matches!(m, Modal::Voice) && app.store.voice.is_none() => {
+                    app.join_or_transfer_voice();
                 }
                 KeyCode::Enter | KeyCode::Char('q') => return ModalOutcome::Close,
                 _ => {}

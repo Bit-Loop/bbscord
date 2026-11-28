@@ -582,16 +582,148 @@ pub fn render_stage(app: &mut App, area: Rect, buf: &mut Buffer, ctx: &Ctx<'_>, 
         return;
     }
     let Some(v) = app.store.voice.clone() else {
-        let lines = [
-            "Not in voice.".to_string(),
-            "[v] join selected voice channel".to_string(),
-            "[a] call this DM / Group DM".to_string(),
-        ];
-        for (i, l) in lines.iter().enumerate() {
+        if let Some(remote) = app.remote_call_info() {
+            let mut y = area.y;
+            let bottom = area.bottom();
+            let head = if remote.self_on_other_device {
+                format!(
+                    "{} Active call on another device {} {} {} {}",
+                    ctx.g.phone,
+                    ctx.g.dot,
+                    sanitize_single_line(&remote.channel_label),
+                    ctx.g.dot,
+                    remote.participants.len(),
+                )
+            } else if remote.incoming_ring {
+                format!(
+                    "{} Incoming call {} {}",
+                    ctx.g.phone,
+                    ctx.g.dot,
+                    sanitize_single_line(&remote.channel_label),
+                )
+            } else if remote.outgoing_ring {
+                format!(
+                    "{} Ringing {} {}…",
+                    ctx.g.phone,
+                    ctx.g.dot,
+                    sanitize_single_line(&remote.channel_label),
+                )
+            } else {
+                format!(
+                    "{} Active call {} {} {} {}",
+                    ctx.g.phone,
+                    ctx.g.dot,
+                    sanitize_single_line(&remote.channel_label),
+                    ctx.g.dot,
+                    remote.participants.len(),
+                )
+            };
             draw::put(
                 buf,
                 area.x,
-                area.y + u16::try_from(i).unwrap_or(0),
+                y,
+                &ctx.n(&head),
+                area.width,
+                ctx.s(Role::Hotkey).add_modifier(Modifier::BOLD),
+            );
+            y += 1;
+            if y < bottom && remote.self_on_other_device {
+                draw::put(
+                    buf,
+                    area.x,
+                    y,
+                    &ctx.n("Audio is currently on another Discord client."),
+                    area.width,
+                    ctx.s(Role::Inactive),
+                );
+                y += 1;
+            }
+            let my_id = app.store.me.as_ref().map(|u| u.id);
+            let reserved_footer = 2u16;
+            for p in &remote.participants {
+                if y + reserved_footer >= bottom {
+                    break;
+                }
+                let mut flags = String::new();
+                if p.self_mute || p.server_mute {
+                    flags.push_str(" [M]");
+                }
+                if p.self_deaf || p.server_deaf {
+                    flags.push_str(" [D]");
+                }
+                if p.streaming {
+                    flags.push_str(" [LIVE]");
+                }
+                if my_id == Some(p.user_id) {
+                    flags.push_str(" (other device)");
+                }
+                let line = format!(
+                    " {} {}{flags}",
+                    ctx.g.speaking,
+                    sanitize_single_line(&p.display_name)
+                );
+                draw::put(buf, area.x, y, &ctx.n(&line), area.width, ctx.s(Role::Fg));
+                y += 1;
+            }
+            if y < bottom {
+                let hint = if remote.self_on_other_device {
+                    if overlay {
+                        "[Enter / v] transfer call to bbscord  [q] close"
+                    } else {
+                        "[v] transfer call to bbscord"
+                    }
+                } else if remote.incoming_ring {
+                    "[Enter / v / a] answer call  [h] decline"
+                } else if remote.outgoing_ring {
+                    "[h] cancel ring"
+                } else if overlay {
+                    "[Enter / v] join call  [q] close"
+                } else {
+                    "[v] join call"
+                };
+                let hy = (y + 1).min(bottom.saturating_sub(1));
+                draw::put(
+                    buf,
+                    area.x,
+                    hy,
+                    &ctx.n(hint),
+                    area.width,
+                    ctx.s(Role::Title).add_modifier(Modifier::BOLD),
+                );
+            }
+            return;
+        }
+        let active_call_ch = app
+            .active_channel
+            .and_then(|cid| app.store.channel(cid))
+            .filter(|c| c.kind.supports_voice_call())
+            .map(|c| (c.kind.is_dm(), sanitize_single_line(&c.display_label()).into_owned()));
+        let lines = match active_call_ch {
+            Some((true, label)) => vec![
+                "Not in voice.".to_string(),
+                format!("[Enter / v] join or transfer call in {label}"),
+                format!("[a] ring {label}"),
+            ],
+            Some((false, label)) => vec![
+                "Not in voice.".to_string(),
+                format!("[Enter / v] join voice channel {label}"),
+                "[a] call a DM / Group DM".to_string(),
+            ],
+            None => vec![
+                "Not in voice.".to_string(),
+                "[v] join selected voice channel".to_string(),
+                "[a] call this DM / Group DM".to_string(),
+            ],
+        };
+        for (i, l) in lines.iter().enumerate() {
+            let row = area.y + u16::try_from(i).unwrap_or(0);
+            if row >= area.bottom() {
+                break;
+            }
+            draw::put(
+                buf,
+                area.x,
+                row,
                 &ctx.n(l),
                 area.width,
                 ctx.s(Role::Inactive),

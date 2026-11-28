@@ -68,6 +68,8 @@ pub mod opcodes {
     pub const HELLO: u8 = 10;
     /// Server -> Client heartbeat acknowledgement.
     pub const HEARTBEAT_ACK: u8 = 11;
+    /// Client -> Server query/subscribe active DM or Group DM call state (`CALL_CREATE`).
+    pub const CALL_CONNECT: u8 = 13;
     /// Client -> Server lazy guild channel subscription (single guild).
     pub const LAZY_REQUEST: u8 = 14;
     /// Client -> Server Go Live stream create.
@@ -387,6 +389,11 @@ pub enum GatewayCommand {
         /// Maximum members to return when querying by prefix (`0` = all / server cap).
         limit: u32,
     },
+    /// Op `13`: Query/subscribe to active call state (`CALL_CREATE`) for a DM or Group DM channel.
+    CallConnect {
+        /// Target DM or Group DM channel Snowflake.
+        channel_id: Snowflake,
+    },
     /// Op `14`: Single-guild lazy channel / member-list subscription.
     LazyRequest {
         /// Target guild Snowflake.
@@ -504,6 +511,11 @@ impl GatewayHandle {
             user_ids,
             limit: 25,
         })
+    }
+
+    /// Send Op `13` (`CALL_CONNECT`) to query/subscribe to an active call in a DM or Group DM.
+    pub fn call_connect(&self, channel_id: Snowflake) -> CoreResult<()> {
+        self.send(GatewayCommand::CallConnect { channel_id })
     }
 
     /// Send Op `14` (`LAZY_REQUEST`) to subscribe to a guild channel's member list and typing.
@@ -662,6 +674,12 @@ pub fn serialize_gateway_command(cmd: &GatewayCommand) -> CoreResult<Option<Stri
                 "d": d
             })
         }
+        GatewayCommand::CallConnect { channel_id } => serde_json::json!({
+            "op": opcodes::CALL_CONNECT,
+            "d": {
+                "channel_id": channel_id
+            }
+        }),
         GatewayCommand::LazyRequest { guild_id, payload } => {
             let mut d = serde_json::to_value(payload)
                 .map_err(|err| CoreError::Protocol(format!("serialize Op 14 payload: {err}")))?;
@@ -1664,11 +1682,40 @@ impl GatewaySessionState {
                 .and_then(|c| c.guild_id)
                 .or(vs.guild_id);
             let participants = self.build_voice_roster(prev_ch);
+            let empty_prev = participants.is_empty();
             outcome.events.push(BackendEvent::VoiceRosterUpdated {
                 guild_id: prev_guild,
                 channel_id: prev_ch,
                 participants,
             });
+            if matches!(
+                self.active_calls.get(&prev_ch),
+                Some(CallRingState::Active { .. })
+            ) {
+                if empty_prev {
+                    self.active_calls.remove(&prev_ch);
+                    if self.active_call_channel == Some(prev_ch) {
+                        self.active_call_channel = self.active_calls.keys().next().copied();
+                        let next_state = self
+                            .active_call_channel
+                            .and_then(|cid| self.active_calls.get(&cid).cloned())
+                            .unwrap_or(CallRingState::Idle);
+                        outcome
+                            .events
+                            .push(BackendEvent::CallRingUpdated(next_state));
+                    }
+                } else if let Some(states) = self.voice_states.get(&prev_ch) {
+                    let connected_user_ids: Vec<Snowflake> = states.keys().copied().collect();
+                    let updated = CallRingState::Active {
+                        channel_id: prev_ch,
+                        connected_user_ids,
+                    };
+                    self.active_calls.insert(prev_ch, updated.clone());
+                    if self.active_call_channel == Some(prev_ch) {
+                        outcome.events.push(BackendEvent::CallRingUpdated(updated));
+                    }
+                }
+            }
         }
 
         if let Some(ch_id) = target_channel {
@@ -1681,6 +1728,21 @@ impl GatewaySessionState {
                 channel_id: ch_id,
                 participants,
             });
+            if matches!(
+                self.active_calls.get(&ch_id),
+                Some(CallRingState::Active { .. })
+            ) && let Some(states) = self.voice_states.get(&ch_id)
+            {
+                let connected_user_ids: Vec<Snowflake> = states.keys().copied().collect();
+                let updated = CallRingState::Active {
+                    channel_id: ch_id,
+                    connected_user_ids,
+                };
+                self.active_calls.insert(ch_id, updated.clone());
+                if self.active_call_channel == Some(ch_id) {
+                    outcome.events.push(BackendEvent::CallRingUpdated(updated));
+                }
+            }
         }
     }
 
@@ -1720,7 +1782,7 @@ impl GatewaySessionState {
 
     fn handle_call_event(
         &mut self,
-        call: WireCallEvent,
+        mut call: WireCallEvent,
         is_create: bool,
         outcome: &mut GatewayFrameOutcome,
     ) {
@@ -1728,19 +1790,23 @@ impl GatewaySessionState {
             .channels_by_id
             .get(&call.channel_id)
             .is_some_and(|ch| ch.kind == ChannelKind::GroupDm);
-        let caller_id = call.voice_states.first().map(|vs| vs.user_id);
-        let caller_name = caller_id.map(|cid| {
-            self.users_by_id
-                .get(&cid)
-                .map(|u| u.display_name().to_owned())
-                .unwrap_or_else(|| format!("user-{cid}"))
-        });
 
-        // Update sidebar voice roster for this DM/Group DM call channel.
-        if !call.voice_states.is_empty() {
+        // Discord omits `voice_states` inside `CALL_UPDATE` frames (only `CALL_CREATE` carries
+        // the full snapshot); preserve tracked channel voice states so a `CALL_UPDATE` with
+        // `ringing: []` never falsely resets an ongoing call back to `CallRingState::Idle`.
+        if call.voice_states.is_empty() && !is_create {
+            if let Some(tracked) = self.voice_states.get(&call.channel_id) {
+                let mut preserved: Vec<WireVoiceState> = tracked.values().cloned().collect();
+                preserved.sort_by_key(|vs| vs.user_id);
+                call.voice_states = preserved;
+            }
+        } else if !call.voice_states.is_empty() {
             let entry = self.voice_states.entry(call.channel_id).or_default();
             entry.clear();
-            for vs in &call.voice_states {
+            for vs in &mut call.voice_states {
+                if vs.channel_id.is_none() {
+                    vs.channel_id = Some(call.channel_id);
+                }
                 if let Some(member) = &vs.member
                     && let Some(wu) = &member.user
                 {
@@ -1755,6 +1821,14 @@ impl GatewaySessionState {
                 participants,
             });
         }
+
+        let caller_id = call.voice_states.first().map(|vs| vs.user_id);
+        let caller_name = caller_id.map(|cid| {
+            self.users_by_id
+                .get(&cid)
+                .map(|u| u.display_name().to_owned())
+                .unwrap_or_else(|| format!("user-{cid}"))
+        });
 
         let ring_state = self.map_call_event(&call, caller_id, caller_name.as_deref(), is_group_dm);
         let sig = if is_create {

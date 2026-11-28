@@ -1,6 +1,6 @@
 //! Unified runtime service wiring for both offline `--mock-demo` and production live Discord mode.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
@@ -68,6 +68,7 @@ impl VoiceSignalingBridge for GatewayVoiceBridge {
 struct NameRegistry {
     channels: RwLock<HashMap<Snowflake, String>>,
     users: RwLock<HashMap<Snowflake, String>>,
+    dm_channels: RwLock<HashSet<Snowflake>>,
 }
 
 impl NameRegistry {
@@ -81,14 +82,20 @@ impl NameRegistry {
                 self.record_user(current_user.id, current_user.display_name());
                 for ch in dm_channels {
                     self.record_channel(ch.id, &ch.display_label());
+                    self.record_dm(ch.id);
                     for r in &ch.recipients {
                         self.record_user(r.id, r.display_name());
                     }
                 }
             }
-            BackendEvent::ChannelsLoaded { channels, .. } => {
+            BackendEvent::ChannelsLoaded {
+                guild_id, channels, ..
+            } => {
                 for ch in channels {
                     self.record_channel(ch.id, &ch.display_label());
+                    if guild_id.is_none() || ch.kind.is_dm() {
+                        self.record_dm(ch.id);
+                    }
                     for r in &ch.recipients {
                         self.record_user(r.id, r.display_name());
                     }
@@ -96,6 +103,9 @@ impl NameRegistry {
             }
             BackendEvent::ChannelUpserted(ch) => {
                 self.record_channel(ch.id, &ch.display_label());
+                if ch.kind.is_dm() {
+                    self.record_dm(ch.id);
+                }
                 for r in &ch.recipients {
                     self.record_user(r.id, r.display_name());
                 }
@@ -151,6 +161,19 @@ impl NameRegistry {
 
     fn user_name(&self, id: Snowflake) -> Option<String> {
         self.users.read().ok().and_then(|m| m.get(&id).cloned())
+    }
+
+    fn record_dm(&self, id: Snowflake) {
+        if let Ok(mut set) = self.dm_channels.write() {
+            set.insert(id);
+        }
+    }
+
+    fn is_dm(&self, id: Snowflake) -> bool {
+        self.dm_channels
+            .read()
+            .ok()
+            .is_some_and(|set| set.contains(&id))
     }
 }
 
@@ -221,11 +244,13 @@ impl RuntimeServices {
                 mock_discord.subscribe_events(),
                 event_tx.clone(),
                 Arc::clone(&names),
+                None,
             ),
             forward_broadcast(
                 mock_voice.subscribe_voice_events(),
                 event_tx.clone(),
                 Arc::clone(&names),
+                None,
             ),
             forward_video_frames(mock_video.subscribe_frames(), event_tx.clone()),
             voice_worker,
@@ -350,11 +375,17 @@ impl RuntimeServices {
         );
 
         let mut tasks = vec![
-            forward_broadcast(shared_bus.subscribe(), event_tx.clone(), Arc::clone(&names)),
+            forward_broadcast(
+                shared_bus.subscribe(),
+                event_tx.clone(),
+                Arc::clone(&names),
+                Some(gateway_handle.clone()),
+            ),
             forward_broadcast(
                 live_voice.subscribe_voice_events(),
                 event_tx.clone(),
                 Arc::clone(&names),
+                None,
             ),
             forward_video_frames(video_trait.subscribe_frames(), event_tx.clone()),
             voice_worker,
@@ -732,6 +763,14 @@ async fn execute_ui_action(
             });
         }
         UiAction::SelectChannel(channel_id) => {
+            // Query Discord Gateway Op 13 (`CALL_CONNECT`) when opening any DM or Group DM so
+            // ongoing calls (including calls active on another device like a phone) surface
+            // immediately via `CALL_CREATE`.
+            if let Some(ref gw) = gateway
+                && names.is_dm(channel_id)
+            {
+                let _ = gw.call_connect(channel_id);
+            }
             let messages = discord.fetch_messages(channel_id, None, 50).await?;
             let has_more_before = messages.len() >= 50;
             let _ = event_tx.send(BackendEvent::MessagesLoaded {
@@ -1095,12 +1134,26 @@ fn forward_broadcast(
     mut rx: broadcast::Receiver<BackendEvent>,
     tx: mpsc::UnboundedSender<BackendEvent>,
     names: Arc<NameRegistry>,
+    gateway: Option<GatewayHandle>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             match rx.recv().await {
                 Ok(ev) => {
                     names.observe_event(&ev);
+                    // On Gateway READY, probe the top 10 most recent DM / Group DM channels via
+                    // Op 13 (`CALL_CONNECT`) so active calls (e.g. an ongoing phone call) are
+                    // discovered immediately even before selecting the DM.
+                    if let (Some(gw), BackendEvent::Ready { dm_channels, .. }) = (&gateway, &ev) {
+                        let mut recent: Vec<(u64, Snowflake)> = dm_channels
+                            .iter()
+                            .map(|c| (c.last_message_id.unwrap_or(c.id).as_u64(), c.id))
+                            .collect();
+                        recent.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+                        for (_, ch_id) in recent.into_iter().take(10) {
+                            let _ = gw.call_connect(ch_id);
+                        }
+                    }
                     if tx.send(ev).is_err() {
                         break;
                     }
@@ -1266,6 +1319,37 @@ fn spawn_gateway_signaling_bridge(
                 } => {
                     let connected_user_ids: Vec<Snowflake> =
                         voice_states.iter().map(|vs| vs.user_id).collect();
+                    // Pre-cache remote DM call participants into `DiscordVoiceEngine` so joining
+                    // or transferring into an ongoing DM call hydrates all participants & DAVE
+                    // recognized users immediately. Skip `local_user_id` so another device's
+                    // `session_id` never races with this client's voice session tracking.
+                    for st in voice_states {
+                        if st.user_id == local_user_id {
+                            continue;
+                        }
+                        let display_name = st
+                            .member
+                            .as_ref()
+                            .and_then(WireGuildMember::display_name)
+                            .or_else(|| names.user_name(st.user_id));
+                        if let Some(ref name) = display_name {
+                            names.record_user(st.user_id, name);
+                        }
+                        voice
+                            .handle_voice_state_update(VoiceStateUpdateEvent {
+                                guild_id: None,
+                                channel_id: st.channel_id.or(Some(channel_id)),
+                                user_id: st.user_id,
+                                session_id: st.session_id,
+                                self_mute: st.self_mute,
+                                self_deaf: st.self_deaf,
+                                mute: st.mute,
+                                deaf: st.deaf,
+                                self_stream: st.self_stream.unwrap_or(false),
+                                display_name,
+                            })
+                            .await;
+                    }
                     let resolved_caller_name = caller_name
                         .or_else(|| caller_id.and_then(|cid| names.user_name(cid)));
                     voice.handle_call_update(CallUpdateEvent {

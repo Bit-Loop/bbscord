@@ -2289,3 +2289,90 @@ fn gateway_roles_mute_settings_ack_partial_patch_voice_roster_and_scoped_calls()
         .iter()
         .any(|e| matches!(e, BackendEvent::CallRingUpdated(CallRingState::Idle))));
 }
+
+#[test]
+fn call_connect_op13_and_active_other_device_dm_call_lifecycle() {
+    // 1. Outbound Op 13 (`CALL_CONNECT`) JSON wire format.
+    let op13 = serialize_gateway_command(&GatewayCommand::CallConnect {
+        channel_id: Snowflake(4001),
+    })
+    .expect("serialize op 13")
+    .expect("json string");
+    let v13: serde_json::Value = serde_json::from_str(&op13).expect("valid json");
+    assert_eq!(v13["op"], opcodes::CALL_CONNECT);
+    assert_eq!(v13["d"]["channel_id"], "4001");
+
+    // 2. Seed READY with local user 1001 and DM channel 4002 with peer 1002.
+    let mut state = GatewaySessionState::default();
+    let _ = state
+        .handle_raw_frame(br#"{"op":0,"s":1,"t":"READY","d":{"session_id":"sess-main","user":{"id":"1001","username":"localuser","global_name":"Local User"},"users":[{"id":"1002","username":"peer","global_name":"Peer Friend"}],"private_channels":[{"id":"4002","type":1,"recipient_ids":["1002"]}],"guilds":[]}}"#)
+        .expect("ready");
+
+    // 3. CALL_CREATE returned in response to Op 13 when `localuser` is already in a call on
+    //    another device (e.g. phone): `ringing` is empty, `voice_states` lists both users (and
+    //    omits nested `channel_id`, which Discord sometimes elides on CALL_CREATE).
+    let create = state
+        .handle_raw_frame(
+            br#"{"op":0,"s":2,"t":"CALL_CREATE","d":{"channel_id":"4002","ringing":[],"voice_states":[{"user_id":"1001","session_id":"phone-sess"},{"user_id":"1002","session_id":"peer-sess"}]}}"#,
+        )
+        .expect("call create");
+    assert!(create.events.iter().any(|e| matches!(
+        e,
+        BackendEvent::VoiceRosterUpdated {
+            channel_id: Snowflake(4002),
+            participants,
+            ..
+        } if participants.len() == 2
+    )));
+    assert!(create.events.iter().any(|e| matches!(
+        e,
+        BackendEvent::CallRingUpdated(CallRingState::Active {
+            channel_id: Snowflake(4002),
+            connected_user_ids,
+        }) if connected_user_ids.len() == 2
+    )));
+
+    // 4. Subsequent CALL_UPDATE omitting `voice_states` must preserve CallRingState::Active
+    //    instead of falsely resetting back to Idle!
+    let update = state
+        .handle_raw_frame(
+            br#"{"op":0,"s":3,"t":"CALL_UPDATE","d":{"channel_id":"4002","ringing":[]}}"#,
+        )
+        .expect("call update");
+    assert!(
+        update.events.iter().any(|e| matches!(
+            e,
+            BackendEvent::CallRingUpdated(CallRingState::Active {
+                channel_id: Snowflake(4002),
+                connected_user_ids,
+            }) if connected_user_ids.len() == 2
+        )),
+        "CALL_UPDATE without voice_states must keep CallRingState::Active: {:?}",
+        update.events
+    );
+    assert!(update.signaling.iter().any(|s| matches!(
+        s,
+        GatewaySignalingEvent::CallUpdate {
+            channel_id: Snowflake(4002),
+            voice_states,
+            ..
+        } if voice_states.len() == 2
+            && voice_states.iter().all(|vs| vs.channel_id == Some(Snowflake(4002)))
+    )));
+
+    // 5. When both users disconnect via VOICE_STATE_UPDATE(channel_id: null), active call clears.
+    let _ = state
+        .handle_raw_frame(
+            br#"{"op":0,"s":4,"t":"VOICE_STATE_UPDATE","d":{"channel_id":null,"user_id":"1001","session_id":"phone-sess"}}"#,
+        )
+        .expect("vsu leave 1");
+    let leave2 = state
+        .handle_raw_frame(
+            br#"{"op":0,"s":5,"t":"VOICE_STATE_UPDATE","d":{"channel_id":null,"user_id":"1002","session_id":"peer-sess"}}"#,
+        )
+        .expect("vsu leave 2");
+    assert!(leave2
+        .events
+        .iter()
+        .any(|e| matches!(e, BackendEvent::CallRingUpdated(CallRingState::Idle))));
+}

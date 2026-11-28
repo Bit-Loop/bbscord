@@ -49,6 +49,18 @@ pub enum Effect {
     Bell,
 }
 
+/// Active call or voice session observed via Gateway state while `bbscord` itself is not yet
+/// attached (`store.voice.is_none()`), including calls currently running on another device.
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteCallInfo {
+    pub(crate) channel_id: Snowflake,
+    pub(crate) channel_label: String,
+    pub(crate) participants: Vec<bbs_core::VoiceParticipant>,
+    pub(crate) self_on_other_device: bool,
+    pub(crate) incoming_ring: bool,
+    pub(crate) outgoing_ring: bool,
+}
+
 /// Editing mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
@@ -1096,6 +1108,111 @@ impl App {
         }
     }
 
+    pub(crate) fn remote_call_info(&self) -> Option<RemoteCallInfo> {
+        if self.store.voice.is_some() {
+            return None;
+        }
+        let my_id = self.store.me.as_ref().map(|u| u.id);
+        let ring_channel = match &self.store.ring {
+            CallRingState::IncomingRinging { channel_id, .. }
+            | CallRingState::OutgoingRinging { channel_id, .. }
+            | CallRingState::Active { channel_id, .. } => Some(*channel_id),
+            CallRingState::Idle => None,
+        };
+
+        let active_candidate = self.active_channel.filter(|&ch| {
+            !self.store.effective_voice_occupants(ch).is_empty() || ring_channel == Some(ch)
+        });
+
+        let other_device_candidate = my_id.and_then(|me| {
+            let mut matches: Vec<Snowflake> = self
+                .store
+                .voice_occupants
+                .iter()
+                .filter_map(|(&ch, parts)| {
+                    parts.iter().any(|p| p.user_id == me).then_some(ch)
+                })
+                .collect();
+            matches.sort_unstable_by_key(|id| id.as_u64());
+            matches.into_iter().next()
+        });
+
+        let channel_id = active_candidate.or(ring_channel).or(other_device_candidate)?;
+
+        let mut participants = self.store.effective_voice_occupants(channel_id);
+        if let CallRingState::Active {
+            channel_id: ring_ch,
+            connected_user_ids,
+        } = &self.store.ring
+            && *ring_ch == channel_id
+        {
+            for &uid in connected_user_ids {
+                if !participants.iter().any(|p| p.user_id == uid) {
+                    let display_name = self
+                        .store
+                        .user_name(uid)
+                        .unwrap_or_else(|| format!("user-{uid}"));
+                    participants.push(bbs_core::VoiceParticipant {
+                        user_id: uid,
+                        display_name,
+                        speaking: false,
+                        self_mute: false,
+                        self_deaf: false,
+                        server_mute: false,
+                        server_deaf: false,
+                        volume: 100,
+                        rms_db: bbs_core::VoiceParticipant::MIN_RMS_DB,
+                        dave_verified: false,
+                        streaming: false,
+                    });
+                }
+            }
+        }
+
+        let incoming_ring = matches!(
+            &self.store.ring,
+            CallRingState::IncomingRinging { channel_id: cid, .. } if *cid == channel_id
+        );
+        let outgoing_ring = matches!(
+            &self.store.ring,
+            CallRingState::OutgoingRinging { channel_id: cid, .. } if *cid == channel_id
+        );
+        let self_on_other_device =
+            my_id.is_some_and(|me| participants.iter().any(|p| p.user_id == me));
+
+        let channel_label = self
+            .store
+            .channel(channel_id)
+            .map(|c| c.display_label())
+            .unwrap_or_else(|| format!("call-{channel_id}"));
+
+        Some(RemoteCallInfo {
+            channel_id,
+            channel_label,
+            participants,
+            self_on_other_device,
+            incoming_ring,
+            outgoing_ring,
+        })
+    }
+
+    pub(crate) fn join_or_transfer_voice(&mut self) {
+        if self.store.voice.is_none()
+            && let Some(remote) = self.remote_call_info()
+        {
+            let guild_id = self
+                .store
+                .channel(remote.channel_id)
+                .and_then(|c| c.guild_id);
+            self.pending.push(Effect::Action(UiAction::JoinVoice {
+                guild_id,
+                channel_id: remote.channel_id,
+            }));
+            return;
+        }
+        self.join_voice();
+    }
+
     pub(crate) fn call(&mut self) {
         if let CallRingState::IncomingRinging { .. } = self.store.ring {
             self.answer_or_hangup();
@@ -1108,14 +1225,21 @@ impl App {
             return;
         };
         if c.kind.is_dm() {
+            let already_active = !self.store.effective_voice_occupants(ch).is_empty()
+                || matches!(
+                    &self.store.ring,
+                    CallRingState::Active { channel_id, .. } if *channel_id == ch
+                );
             self.pending.push(Effect::Action(UiAction::JoinVoice {
                 guild_id: None,
                 channel_id: ch,
             }));
-            self.pending.push(Effect::Action(UiAction::RingCall {
-                channel_id: ch,
-                recipient_ids: None,
-            }));
+            if !already_active {
+                self.pending.push(Effect::Action(UiAction::RingCall {
+                    channel_id: ch,
+                    recipient_ids: None,
+                }));
+            }
         }
     }
 
@@ -1157,6 +1281,19 @@ impl App {
                     channel_id: ch,
                 }));
             }
+            return;
+        }
+        if self.store.voice.is_none()
+            && let Some(remote) = self.remote_call_info()
+        {
+            let guild_id = self
+                .store
+                .channel(remote.channel_id)
+                .and_then(|c| c.guild_id);
+            self.pending.push(Effect::Action(UiAction::JoinVoice {
+                guild_id,
+                channel_id: remote.channel_id,
+            }));
         }
     }
 
@@ -2290,7 +2427,7 @@ impl App {
             ']' => self.jump_unread(1),
             '[' => self.jump_unread(-1),
             'm' => self.toggle_mute(),
-            'v' if in_voice_ctx => self.open(Modal::Dave),
+            'v' if in_voice_ctx && self.store.voice.is_some() => self.open(Modal::Dave),
             'v' => self.join_voice(),
             'a' => self.call(),
             'h' if self.focus == Focus::Sidebar

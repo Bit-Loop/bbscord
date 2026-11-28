@@ -21,7 +21,7 @@ Download `bbscord-esp32-<version>-<chip>-factory.bin` from GitHub Releases and f
 
 ```bash
 # Example for classic ESP32 (replace --chip with esp32s3 / esp32c3 / esp32c6 as needed)
-esptool.py --chip esp32 --port /dev/ttyUSB0 --baud 460800 write_flash 0x0 bbscord-esp32-1.0.0-esp32-factory.bin
+esptool.py --chip esp32 --port /dev/ttyUSB0 --baud 460800 write_flash 0x0 bbscord-esp32-1.0.1-esp32-factory.bin
 ```
 
 ## Connecting to `bbscord`

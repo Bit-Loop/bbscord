@@ -1310,3 +1310,145 @@ fn attach_modal_browse_preview_multiselect_slash_cmd_and_send() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn shift_v_shows_active_other_device_dm_call_and_transfers_without_ringing() {
+    let mut app = demo_app(ResolvedCharset::Utf8, false);
+    let me_id = app.store.me.as_ref().expect("me").id;
+    app.select_channel(mock_ids::CH_DM_ALICE);
+
+    // Simulate discovering an ongoing DM call via Gateway Op 13 -> CALL_CREATE where `me_id`
+    // is already connected on another device (phone) while `bbscord` has `store.voice == None`.
+    let make_p = |uid: bbs_core::Snowflake, name: &str| bbs_core::VoiceParticipant {
+        user_id: uid,
+        display_name: name.to_string(),
+        speaking: false,
+        self_mute: false,
+        self_deaf: false,
+        server_mute: false,
+        server_deaf: false,
+        volume: 100,
+        rms_db: bbs_core::VoiceParticipant::MIN_RMS_DB,
+        dave_verified: false,
+        streaming: false,
+    };
+    let _ = app.handle_event(bbs_core::BackendEvent::VoiceRosterUpdated {
+        guild_id: None,
+        channel_id: mock_ids::CH_DM_ALICE,
+        participants: vec![
+            make_p(me_id, "Sysop"),
+            make_p(mock_ids::USER_ALICE, "Alice"),
+        ],
+    });
+    let _ = app.handle_event(bbs_core::BackendEvent::CallRingUpdated(
+        bbs_core::CallRingState::Active {
+            channel_id: mock_ids::CH_DM_ALICE,
+            connected_user_ids: vec![me_id, mock_ids::USER_ALICE],
+        },
+    ));
+
+    // Main screen must surface the active-on-another-device banner and status pill.
+    let main_screen = common::dump(&render(&mut app, 120, 36));
+    assert!(
+        main_screen.contains("Active call on another device"),
+        "expected other-device call banner in main view:\n{main_screen}"
+    );
+
+    // Pressing Shift+V opens Modal::Voice with participant info & transfer prompt (NEVER
+    // "Not in a voice session.").
+    let _ = app.handle_key(ch('V'));
+    assert!(app.has_modal());
+    let modal_screen = common::dump(&render(&mut app, 120, 36));
+    assert!(
+        modal_screen.contains("Active call on another device"),
+        "Shift+V modal must detect active call on another device:\n{modal_screen}"
+    );
+    assert!(
+        modal_screen.contains("(other device)"),
+        "Shift+V modal must tag local user as (other device):\n{modal_screen}"
+    );
+    assert!(
+        modal_screen.contains("transfer call to bbscord"),
+        "Shift+V modal must offer transfer action:\n{modal_screen}"
+    );
+    assert!(!modal_screen.contains("Not in a voice session."));
+
+    // Pressing `v` inside Modal::Voice while `store.voice.is_none()` must transfer/join the call
+    // cleanly (NEVER jump into Modal::Dave saying "Not in a voice session." and NEVER re-ring).
+    let fx_v = app.handle_key(ch('v'));
+    let v_actions = actions(&fx_v);
+    assert!(
+        v_actions.iter().any(|a| matches!(
+            a,
+            UiAction::JoinVoice {
+                guild_id: None,
+                channel_id,
+            } if *channel_id == mock_ids::CH_DM_ALICE
+        )),
+        "v inside Modal::Voice must transfer/join active DM call: {v_actions:?}"
+    );
+    assert!(
+        !v_actions
+            .iter()
+            .any(|a| matches!(a, UiAction::RingCall { .. })),
+        "transferring an already active call must not re-ring: {v_actions:?}"
+    );
+    let after_v_screen = common::dump(&render(&mut app, 120, 36));
+    assert!(
+        !after_v_screen.contains("Not in a voice session."),
+        "v in Modal::Voice while detached must NOT switch to DAVE dead-end:\n{after_v_screen}"
+    );
+
+    // Pressing `a` (`app.call()`) on an already-active DM call must also join without re-ringing.
+    let _ = app.handle_key(key(KeyCode::Esc));
+    let fx_a = app.handle_key(ch('a'));
+    let a_actions = actions(&fx_a);
+    assert!(a_actions.iter().any(|a| matches!(
+        a,
+        UiAction::JoinVoice {
+            guild_id: None,
+            channel_id,
+        } if *channel_id == mock_ids::CH_DM_ALICE
+    )));
+    assert!(
+        !a_actions
+            .iter()
+            .any(|a| matches!(a, UiAction::RingCall { .. })),
+        "a on already-active DM call must not send RingCall: {a_actions:?}"
+    );
+
+    // Once actually attached (`store.voice == Some`), Shift+V -> v still switches to DAVE modal.
+    let _ = app.handle_event(bbs_core::BackendEvent::VoiceStatusUpdated(
+        bbs_core::VoiceChannelStatus {
+            guild_id: None,
+            channel_id: mock_ids::CH_DM_ALICE,
+            channel_name: "Alice".to_string(),
+            connection_state: bbs_core::VoiceConnectionState::Connected,
+            self_mute: false,
+            self_deaf: false,
+            ping_ms: Some(18),
+            packet_loss_pct: 0.0,
+            push_to_talk: false,
+            dave: bbs_core::DaveSessionState::Active {
+                epoch: 1,
+                protocol_version: 1,
+                verification_code: "1234567890".to_string(),
+            },
+            participants: vec![
+                make_p(me_id, "Sysop"),
+                make_p(mock_ids::USER_ALICE, "Alice"),
+            ],
+            call_ring: bbs_core::CallRingState::Active {
+                channel_id: mock_ids::CH_DM_ALICE,
+                connected_user_ids: vec![me_id, mock_ids::USER_ALICE],
+            },
+        },
+    ));
+    let _ = app.handle_key(ch('V'));
+    let _ = app.handle_key(ch('v'));
+    let dave_screen = common::dump(&render(&mut app, 120, 36));
+    assert!(
+        dave_screen.contains("DAVE verification") && dave_screen.contains("12345"),
+        "v inside Modal::Voice when attached must still open DAVE verification:\n{dave_screen}"
+    );
+}

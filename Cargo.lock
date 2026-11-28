@@ -540,7 +540,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bbs-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "keyring",
@@ -554,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "bbs-protocol"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "base64",
@@ -582,7 +582,7 @@ dependencies = [
 
 [[package]]
 name = "bbs-runtime-term"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "base64",
  "bbs-core",
@@ -601,7 +601,7 @@ dependencies = [
 
 [[package]]
 name = "bbs-tui"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "bbs-core",
  "crossterm",
@@ -622,7 +622,7 @@ dependencies = [
 
 [[package]]
 name = "bbs-video"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "ashpd",
  "async-trait",
@@ -648,7 +648,7 @@ dependencies = [
 
 [[package]]
 name = "bbs-voice"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -675,7 +675,7 @@ dependencies = [
 
 [[package]]
 name = "bbscord"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "async-trait",

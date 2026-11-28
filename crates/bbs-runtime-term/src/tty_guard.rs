@@ -107,6 +107,17 @@ pub fn kitty_delete_image_data_seq_for(id: u32, tmux_passthrough: bool) -> Strin
     }
 }
 
+/// Return the Kitty graphics global delete sequence (`a=d,d=A,q=2`) freeing all visible placements
+/// and stored pixel buffers, optionally wrapped in `tmux` DCS passthrough.
+#[must_use]
+pub const fn kitty_delete_all_data_seq_for(tmux_passthrough: bool) -> &'static [u8] {
+    if tmux_passthrough {
+        KITTY_TMUX_DELETE_ALL_DATA_SEQ
+    } else {
+        KITTY_DELETE_ALL_DATA_SEQ
+    }
+}
+
 /// Configuration for [`TtyGuard`] terminal mode initialization and restoration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TtyGuardConfig {

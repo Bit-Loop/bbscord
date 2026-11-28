@@ -78,21 +78,21 @@ Download checksum-verified packages from **[GitHub Releases](https://github.com/
 
 - **Debian / Ubuntu (`amd64` & `arm64`):**
   ```bash
-  sudo apt install ./bbscord_1.0.0_amd64.deb   # or _arm64.deb
+  sudo apt install ./bbscord_1.0.1_amd64.deb   # or _arm64.deb
   ```
 - **Arch Linux / Manjaro (`x86_64` & `aarch64`):**
   ```bash
-  sudo pacman -U ./bbscord-1.0.0-1-x86_64.pkg.tar.zst   # or -aarch64.pkg.tar.zst
-  # Or build from PKGBUILD:
-  cd packaging/arch && makepkg -si
+  yay -S bbscord   # or paru -S bbscord (AUR)
+  # Or install a pre-built release package:
+  sudo pacman -U ./bbscord-1.0.1-1-x86_64.pkg.tar.zst   # or -aarch64.pkg.tar.zst
   ```
 - **macOS (Apple Silicon `arm64` & Intel `x86_64`):**
   ```bash
   brew install gstreamer opus
-  tar -xzf bbscord-1.0.0-macos-arm64.tar.gz   # or -x86_64.tar.gz
+  tar -xzf bbscord-1.0.1-macos-arm64.tar.gz   # or -x86_64.tar.gz
   ```
-- **Windows (`x86_64` & `arm64`):** Install the [GStreamer MSVC runtime](https://gstreamer.freedesktop.org/download/#windows) (`1.28+`) and extract `bbscord-1.0.0-windows-x86_64.zip` (or `-arm64.zip`).
-- **ESP32 (`16×2` HD44780 LCD Hardware Bridge — `esp32`, `esp32s3`, `esp32c3`, `esp32c6`):** Flash `bbscord-esp32-1.0.0-<chip>-factory.bin` at `0x0` via `esptool.py` and connect with `./scripts/bbscord-esp32-bridge.sh /dev/ttyUSB0` (see [`firmware/bbscord-esp32/README.md`](firmware/bbscord-esp32/README.md)).
+- **Windows (`x86_64` & `arm64`):** Install the [GStreamer MSVC runtime](https://gstreamer.freedesktop.org/download/#windows) (`1.28+`) and extract `bbscord-1.0.1-windows-x86_64.zip` (or `-arm64.zip`).
+- **ESP32 (`16×2` HD44780 LCD Hardware Bridge — `esp32`, `esp32s3`, `esp32c3`, `esp32c6`):** Flash `bbscord-esp32-1.0.1-<chip>-factory.bin` at `0x0` via `esptool.py` and connect with `./scripts/bbscord-esp32-bridge.sh /dev/ttyUSB0` (see [`firmware/bbscord-esp32/README.md`](firmware/bbscord-esp32/README.md)).
 
 ### Build From Source
 
